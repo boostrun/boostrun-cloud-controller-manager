@@ -166,12 +166,12 @@ func (l *loadBalancers) managed(service *v1.Service) bool {
 
 func (l *loadBalancers) EnsureLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) (*v1.LoadBalancerStatus, error) {
 	if !l.managed(service) {
-		// Opted out: remove what this controller created, then tell the service controller to
-		// leave the Service alone.
+		// Opted out: remove what this controller created. The empty status clears the Service's
+		// EXTERNAL-IP, which would otherwise keep showing an address that was released.
 		if err := l.EnsureLoadBalancerDeleted(ctx, clusterName, service); err != nil {
 			return nil, err
 		}
-		return nil, cloudprovider.ImplementedElsewhere
+		return &v1.LoadBalancerStatus{}, nil
 	}
 	want, err := l.parse(service, clusterName)
 	if err != nil {

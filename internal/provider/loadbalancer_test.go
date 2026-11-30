@@ -862,8 +862,8 @@ func TestDisabledServiceIsSkipped(t *testing.T) {
 	svc := service(tcp(80, 30080))
 	svc.Annotations = map[string]string{AnnotationEnabled: "false"}
 	nodes := []*v1.Node{node("10.0.0.1")}
-	if _, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nodes); !errors.Is(err, cloudprovider.ImplementedElsewhere) {
-		t.Fatalf("err = %v, want ImplementedElsewhere", err)
+	if status, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nodes); err != nil || status == nil || len(status.Ingress) != 0 {
+		t.Fatalf("status = %v, err = %v, want an empty status", status, err)
 	}
 	if err := l.UpdateLoadBalancer(context.Background(), "c", svc, nodes); !errors.Is(err, cloudprovider.ImplementedElsewhere) {
 		t.Fatalf("update err = %v, want ImplementedElsewhere", err)
@@ -889,8 +889,8 @@ func TestDisablingDeletesExistingLoadBalancersAndEnablingRecreatesThem(t *testin
 		t.Fatalf("setup: want 2 load balancers, got %v", f.names())
 	}
 	svc.Annotations = map[string]string{AnnotationEnabled: "false"}
-	if _, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nodes); !errors.Is(err, cloudprovider.ImplementedElsewhere) {
-		t.Fatalf("err = %v, want ImplementedElsewhere", err)
+	if status, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nodes); err != nil || status == nil || len(status.Ingress) != 0 {
+		t.Fatalf("status = %v, err = %v, want an empty status", status, err)
 	}
 	if live, _ := f.ListLoadBalancers(context.Background(), loadBalancerNamePrefix(svc), false); len(live) != 0 {
 		t.Fatalf("disabling must delete the load balancers, left: %v", f.names())
@@ -917,5 +917,24 @@ func TestInvalidEnabledValueKeepsServingAndWarns(t *testing.T) {
 	}
 	if got := events(recorder); len(got) == 0 || !strings.Contains(got[0], reasonInvalidEnabled) {
 		t.Fatalf("events = %v, want %s", got, reasonInvalidEnabled)
+	}
+}
+
+type failingDelete struct{ *fakeAPI }
+
+func (failingDelete) DeleteLoadBalancer(context.Context, string) error {
+	return errors.New("platform unavailable")
+}
+
+func TestDisablingFailsWhenDeletionFails(t *testing.T) {
+	f := newFake()
+	svc := service(tcp(80, 30080))
+	nodes := []*v1.Node{node("10.0.0.1")}
+	_, _ = newLB(f).EnsureLoadBalancer(context.Background(), "c", svc, nodes)
+	f.activate()
+	svc.Annotations = map[string]string{AnnotationEnabled: "false"}
+	status, err := newLoadBalancers(failingDelete{f}, "nc-1").EnsureLoadBalancer(context.Background(), "c", svc, nodes)
+	if err == nil || status != nil {
+		t.Fatalf("status = %v, err = %v: a failed deletion must be retried, not reported as done", status, err)
 	}
 }

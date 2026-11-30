@@ -77,9 +77,10 @@ pending, run `kubectl describe service web` to see the reason.
 | `loadbalancer.boostrun.com/ip-family` | `ipv4`, `ipv6` | The Service's first IP family |
 
 Set `enabled: "false"` to stop BoostRun serving a Service. Setting it on a Service that is already
-serving **deletes its load balancers**, though `EXTERNAL-IP` still shows the old address; setting it
-back to `true` creates new ones, which may get a different address unless `spec.loadBalancerIP` is
-set. Any other value is reported as an event and the Service is still served.
+serving **deletes its load balancers** and clears its `EXTERNAL-IP`. Setting it back to `true`
+creates new ones, which may get a different address. `spec.loadBalancerIP` keeps the address only
+if it is still free or held by your organization. Any other value is reported as an event and the
+Service is still served.
 
 The network cluster and IP family can't change after creation. Recreate the Service to change them.
 

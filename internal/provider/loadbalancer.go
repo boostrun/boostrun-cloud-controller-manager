@@ -30,6 +30,7 @@ import (
 // BoostRun features can use sibling domains without colliding.
 const (
 	AnnotationPrefix         = "loadbalancer.boostrun.com/"
+	AnnotationEnabled        = AnnotationPrefix + "enabled"
 	AnnotationNetworkCluster = AnnotationPrefix + "network-cluster-id"
 	AnnotationIPFamily       = AnnotationPrefix + "ip-family"
 	AnnotationHealthcheck    = AnnotationPrefix + "healthcheck-type"
@@ -57,6 +58,7 @@ var errSourceRanges = errors.New("loadBalancerSourceRanges is not supported: Boo
 const (
 	reasonNodesSkipped    = "LoadBalancerNodesSkipped"
 	reasonIPFamilyIgnored = "LoadBalancerIPFamilyIgnored"
+	reasonInvalidEnabled  = "LoadBalancerInvalidEnabled"
 )
 
 // API is the subset of the platform client the provider needs.
@@ -143,7 +145,34 @@ func (l *loadBalancers) GetLoadBalancer(ctx context.Context, _ string, service *
 	return statusFor(existing), true, nil
 }
 
+// managed reports whether this controller serves the Service. Services are managed unless the
+// AnnotationEnabled annotation is "false". An unrecognized value is reported on the Service and
+// treated as managed, so a typo never deletes a load balancer.
+func (l *loadBalancers) managed(service *v1.Service) bool {
+	value, ok := service.Annotations[AnnotationEnabled]
+	if !ok {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "true":
+		return true
+	case "false":
+		return false
+	}
+	l.warn(service, reasonInvalidEnabled, fmt.Sprintf("annotation %s has invalid value %q: use \"true\" or \"false\"; "+
+		"the Service is still served", AnnotationEnabled, value))
+	return true
+}
+
 func (l *loadBalancers) EnsureLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) (*v1.LoadBalancerStatus, error) {
+	if !l.managed(service) {
+		// Opted out: remove what this controller created. The empty status clears the Service's
+		// EXTERNAL-IP, which would otherwise keep showing an address that was released.
+		if err := l.EnsureLoadBalancerDeleted(ctx, clusterName, service); err != nil {
+			return nil, err
+		}
+		return &v1.LoadBalancerStatus{}, nil
+	}
 	want, err := l.parse(service, clusterName)
 	if err != nil {
 		return nil, l.failClosed(ctx, service, err)
@@ -266,6 +295,9 @@ func (l *loadBalancers) EnsureLoadBalancer(ctx context.Context, clusterName stri
 }
 
 func (l *loadBalancers) UpdateLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) error {
+	if !l.managed(service) {
+		return cloudprovider.ImplementedElsewhere
+	}
 	want, err := l.parse(service, clusterName)
 	if err != nil {
 		return l.failClosed(ctx, service, err)

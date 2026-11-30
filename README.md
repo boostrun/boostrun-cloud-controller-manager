@@ -69,11 +69,18 @@ pending, run `kubectl describe service web` to see the reason.
 
 | Annotation | Values | Default |
 |---|---|---|
+| `loadbalancer.boostrun.com/enabled` | `true`, `false` | `true` |
 | `loadbalancer.boostrun.com/healthcheck-type` | `tcp`, `http`, `none` | `tcp` (UDP ports are not checked) |
 | `loadbalancer.boostrun.com/healthcheck-path` | Path for `http` checks | `/` |
 | `loadbalancer.boostrun.com/healthcheck-timeout-ms` | 501 to 60000 | `2000` |
 | `loadbalancer.boostrun.com/network-cluster-id` | Network cluster ID | `networkClusterID`, or your only network cluster |
 | `loadbalancer.boostrun.com/ip-family` | `ipv4`, `ipv6` | The Service's first IP family |
+
+Set `enabled: "false"` to stop BoostRun serving a Service. Setting it on a Service that is already
+serving **deletes its load balancers** and clears its `EXTERNAL-IP`. Setting it back to `true`
+creates new ones, which may get a different address. `spec.loadBalancerIP` keeps the address only
+if it is still free or held by your organization. Any other value is reported as an event and the
+Service is still served.
 
 The network cluster and IP family can't change after creation. Recreate the Service to change them.
 

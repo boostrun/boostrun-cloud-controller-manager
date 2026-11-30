@@ -13,6 +13,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
+	cloudprovider "k8s.io/cloud-provider"
 	"k8s.io/cloud-provider/api"
 
 	"github.com/boostrun/boostrun-cloud-controller-manager/internal/brapi"
@@ -840,5 +841,81 @@ func TestFailedDisableStillNamesSourceRanges(t *testing.T) {
 	_, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nil)
 	if err == nil || !strings.Contains(err.Error(), "loadBalancerSourceRanges") || !isRetry(err) {
 		t.Fatalf("err = %v, want a retry that names loadBalancerSourceRanges", err)
+	}
+}
+
+func TestEnabledAnnotationDefaultsToManaged(t *testing.T) {
+	for _, value := range []string{"true", "TRUE", " true "} {
+		f := newFake()
+		svc := service(tcp(80, 30080))
+		svc.Annotations = map[string]string{AnnotationEnabled: value}
+		_, err := newLB(f).EnsureLoadBalancer(context.Background(), "c", svc, []*v1.Node{node("10.0.0.1")})
+		if !isRetry(err) || len(f.balancers) != 1 {
+			t.Fatalf("enabled=%q: err = %v, balancers = %d; want a created load balancer", value, err, len(f.balancers))
+		}
+	}
+}
+
+func TestDisabledServiceIsSkipped(t *testing.T) {
+	f := newFake()
+	l := newLB(f)
+	svc := service(tcp(80, 30080))
+	svc.Annotations = map[string]string{AnnotationEnabled: "false"}
+	nodes := []*v1.Node{node("10.0.0.1")}
+	if _, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nodes); !errors.Is(err, cloudprovider.ImplementedElsewhere) {
+		t.Fatalf("err = %v, want ImplementedElsewhere", err)
+	}
+	if err := l.UpdateLoadBalancer(context.Background(), "c", svc, nodes); !errors.Is(err, cloudprovider.ImplementedElsewhere) {
+		t.Fatalf("update err = %v, want ImplementedElsewhere", err)
+	}
+	if len(f.balancers) != 0 {
+		t.Fatalf("a disabled Service must not get load balancers: %v", f.names())
+	}
+}
+
+func TestDisablingDeletesExistingLoadBalancersAndEnablingRecreatesThem(t *testing.T) {
+	f := newFake()
+	l := newLB(f)
+	svc := service(tcp(80, 30080), tcp(443, 30443))
+	nodes := []*v1.Node{node("10.0.0.1")}
+	for i := 0; i < 3; i++ {
+		_, _ = l.EnsureLoadBalancer(context.Background(), "c", svc, nodes)
+		f.activate()
+	}
+	if _, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nodes); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.balancers) != 2 {
+		t.Fatalf("setup: want 2 load balancers, got %v", f.names())
+	}
+	svc.Annotations = map[string]string{AnnotationEnabled: "false"}
+	if _, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nodes); !errors.Is(err, cloudprovider.ImplementedElsewhere) {
+		t.Fatalf("err = %v, want ImplementedElsewhere", err)
+	}
+	if live, _ := f.ListLoadBalancers(context.Background(), loadBalancerNamePrefix(svc), false); len(live) != 0 {
+		t.Fatalf("disabling must delete the load balancers, left: %v", f.names())
+	}
+	svc.Annotations[AnnotationEnabled] = "true"
+	if _, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nodes); !isRetry(err) {
+		t.Fatalf("re-enabling must create load balancers again, err = %v", err)
+	}
+}
+
+func TestInvalidEnabledValueKeepsServingAndWarns(t *testing.T) {
+	f := newFake()
+	l, recorder := newEventLB(f, "nc-1")
+	svc := service(tcp(80, 30080))
+	svc.Annotations = map[string]string{AnnotationEnabled: "yes"}
+	nodes := []*v1.Node{node("10.0.0.1")}
+	_, _ = l.EnsureLoadBalancer(context.Background(), "c", svc, nodes)
+	f.activate()
+	if _, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nodes); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.balancers) != 1 {
+		t.Fatalf("an invalid value must not remove load balancers: %v", f.names())
+	}
+	if got := events(recorder); len(got) == 0 || !strings.Contains(got[0], reasonInvalidEnabled) {
+		t.Fatalf("events = %v, want %s", got, reasonInvalidEnabled)
 	}
 }

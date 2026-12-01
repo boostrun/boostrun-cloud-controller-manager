@@ -240,19 +240,25 @@ func (l *loadBalancers) managed(service *v1.Service) bool {
 }
 
 func (l *loadBalancers) EnsureLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) (*v1.LoadBalancerStatus, error) {
+	// Serving the Service, so a wait left over from an earlier delete is not this one's. Above the
+	// opt-out branch because opting out is exactly what leaves one behind.
+	l.deletes.done(service.UID)
 	if !l.managed(service) {
-		// Opted out: remove what this controller created, and stop there. Nothing on this path
-		// holds a finalizer — upstream only takes its delete path for a Service that is going
-		// away — so waiting for the platform to release the load balancers would report a working
-		// opt-out as SyncLoadBalancerFailed on every retry. The empty status clears the Service's
-		// EXTERNAL-IP, which would otherwise keep showing an address that was released.
+		// Opted out: remove what this controller created, and stop there. Upstream adds its
+		// finalizer before calling this and never drops it on the ensure path, so a Service that is
+		// later deleted still goes through its delete branch, where the wait lives and the finalizer
+		// is held. Waiting here would only report a working opt-out as SyncLoadBalancerFailed on
+		// every retry. The empty status clears the Service's EXTERNAL-IP, which would otherwise keep
+		// showing an address that was released.
+		//
+		// The trade-off: for an unclassed Service nothing re-checks the delete afterwards, so a
+		// platform that accepts it and then stalls is reported nowhere. The class controller's
+		// opt-out path does not come through here and keeps its wait.
 		if err := l.deleteLoadBalancers(ctx, service); err != nil {
 			return nil, err
 		}
 		return &v1.LoadBalancerStatus{}, nil
 	}
-	// Serving the Service again, so any wait left over from an opt-out is not this delete's.
-	l.deletes.done(service.UID)
 	want, err := l.parse(service, clusterName)
 	if err != nil {
 		return nil, l.failClosed(ctx, service, err)
@@ -452,6 +458,7 @@ func (l *loadBalancers) deleteLoadBalancers(ctx context.Context, service *v1.Ser
 	if err != nil {
 		return wrapAPIError("listing load balancers", err)
 	}
+	var deleted []string
 	for _, balancer := range existing {
 		if balancer.Status == brapi.StatusDeleting {
 			continue
@@ -460,9 +467,15 @@ func (l *loadBalancers) deleteLoadBalancers(ctx context.Context, service *v1.Ser
 			return wrapAPIError("deleting load balancer "+balancer.Name, err)
 		}
 		klog.V(2).Infof("service %s/%s: deleted load balancer %s", service.Namespace, service.Name, balancer.Name)
+		deleted = append(deleted, balancer.Name)
+	}
+	if len(deleted) > 0 {
 		// Named, because the upstream controller records its own generic "Deleting load balancer"
-		// immediately before calling us, and two identical events read as one with count 2.
-		l.event(service, v1.EventTypeNormal, "DeletingLoadBalancer", "Deleting load balancer "+balancer.Name)
+		// immediately before calling us and two identical events read as one with count 2. One
+		// event for the call rather than one per load balancer: a Service with many ports would
+		// otherwise spend its whole event budget on the first attempt.
+		l.event(service, v1.EventTypeNormal, "DeletingLoadBalancer",
+			"Deleting load balancer(s) "+strings.Join(deleted, ", "))
 	}
 	return nil
 }
@@ -490,7 +503,12 @@ type deleteWait struct {
 // an earlier delete rather than part of this one. A Service can leave the delete path and come back
 // — opt out, then opt back in — and carrying the old clock over would report the next, healthy
 // delete as stalled on its very first attempt.
-const deleteWaitStaleAfter = 5 * time.Minute
+//
+// It has to clear the longest gap between two attempts of a delete that is still running, or a live
+// stall would be mistaken for a stale entry and lose its warning for good. The upstream service
+// controller retries a failed delete with an exponential backoff capped at 300s, so anything near
+// that resets a real stall; the class controller's own cadence is 2s/5s/10s.
+const deleteWaitStaleAfter = 30 * time.Minute
 
 // wait records one more wait for the Service and returns the delay before the next attempt and how
 // long it has been waiting.

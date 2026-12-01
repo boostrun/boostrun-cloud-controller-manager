@@ -270,6 +270,22 @@ func TestReleaseKeepsTheFinalizerWhenTheDeleteFails(t *testing.T) {
 	}
 }
 
+func TestClassControllerDoesNotCallThePlatformForAnAlreadyReleasedOptOut(t *testing.T) {
+	// An opted-out Service that is already released stays classed, so it is re-synced on every node
+	// change. Each of those syncs must not cost a platform call that can only answer "nothing".
+	svc := classedService(LoadBalancerClass, tcp(80, 30080))
+	svc.Annotations = map[string]string{AnnotationEnabled: "false"}
+	f := newFake()
+	controller, _ := newTestClassController(t, f, svc)
+
+	if err := controller.syncService(context.Background(), "prod/web"); err != nil {
+		t.Fatal(err)
+	}
+	if f.listCalls != 0 {
+		t.Fatalf("an opted-out Service with no finalizer cost %d platform call(s)", f.listCalls)
+	}
+}
+
 func TestClassControllerDropsTheFinalizerWhenOptedOut(t *testing.T) {
 	// The enabled annotation wins over the class: the load balancers go and the Service is left
 	// for the other controller, so holding the finalizer would only block its deletion.

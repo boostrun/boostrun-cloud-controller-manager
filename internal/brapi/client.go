@@ -319,6 +319,13 @@ func decode(resp *reply, out any) (*envelope, error) {
 		}
 		return nil, apiErr
 	}
+	// A successful response may carry no body: a 204, or a DELETE that reports nothing. There is
+	// nothing to decode, and calling that a failure would report a delete that succeeded as failed,
+	// which the caller retries while its finalizer holds the Service in Terminating. Only when the
+	// caller expects no data — an empty body where data was expected is still an error.
+	if out == nil && len(bytes.TrimSpace(resp.body)) == 0 {
+		return &env, nil
+	}
 	if jsonErr != nil {
 		return nil, fmt.Errorf("decoding platform API response: %w", jsonErr)
 	}

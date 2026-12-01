@@ -73,6 +73,37 @@ func TestCreateSendsIdempotencyKeyAndBody(t *testing.T) {
 	}
 }
 
+func TestDeleteToleratesAResponseWithNoBody(t *testing.T) {
+	// The platform is free to answer a delete with 204, or with a 2xx and nothing to say. Treating
+	// that as a decode failure reports a delete that succeeded as failed, and the controller retries
+	// it while its finalizer keeps the Service in Terminating.
+	for _, status := range []int{http.StatusNoContent, http.StatusOK} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodDelete {
+					t.Errorf("method = %s, want DELETE", r.Method)
+				}
+				w.WriteHeader(status)
+			}))
+			defer server.Close()
+			client := NewClient(server.URL, StaticKey("k"), "", nil)
+			if err := client.DeleteLoadBalancer(context.Background(), "lb-1"); err != nil {
+				t.Fatalf("delete = %v, want nil", err)
+			}
+		})
+	}
+}
+
+func TestAnEmptyBodyWhereDataWasExpectedIsStillAnError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	if _, err := NewClient(server.URL, StaticKey("k"), "", nil).GetLoadBalancer(context.Background(), "lb-1"); err == nil {
+		t.Fatal("an empty body where the caller expects a load balancer must be an error")
+	}
+}
+
 func TestNotFound(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)

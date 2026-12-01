@@ -21,6 +21,7 @@ import (
 
 type fakeAPI struct {
 	balancers    map[string]*brapi.LoadBalancer
+	listCalls    int
 	nextID       int
 	allocate     string // IP given to a LB created without frontend_ip, once activate() runs
 	rejectIPs    map[string]bool
@@ -32,6 +33,7 @@ type fakeAPI struct {
 	clusters     []brapi.NetworkCluster
 	clusterCalls int
 	updateErr    error // returned by every UpdateLoadBalancer when set
+	deleteErr    error // returned by every DeleteLoadBalancer when set
 }
 
 func newFake() *fakeAPI {
@@ -39,6 +41,7 @@ func newFake() *fakeAPI {
 }
 
 func (f *fakeAPI) ListLoadBalancers(_ context.Context, prefix string, includeDeleting bool) ([]brapi.LoadBalancer, error) {
+	f.listCalls++
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
@@ -100,6 +103,9 @@ func (f *fakeAPI) UpdateLoadBalancer(_ context.Context, id string, r brapi.Updat
 }
 
 func (f *fakeAPI) DeleteLoadBalancer(_ context.Context, id string) error {
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
 	if b, ok := f.balancers[id]; ok {
 		b.Status = brapi.StatusDeleting
 	}
@@ -173,6 +179,16 @@ func (f *fakeAPI) activate() {
 				}
 				b.FrontendIP = &ip
 			}
+		}
+	}
+}
+
+// finishDeletes drops the load balancers the platform has finished deleting, which is what a real
+// platform does a few seconds after it accepts the delete.
+func (f *fakeAPI) finishDeletes() {
+	for id, b := range f.balancers {
+		if b.Status == brapi.StatusDeleting {
+			delete(f.balancers, id)
 		}
 	}
 }
@@ -370,6 +386,18 @@ func TestDeleteAndGet(t *testing.T) {
 	if status, exists, _ := l.GetLoadBalancer(context.Background(), "c", svc); !exists || status.Ingress[0].IP == "" {
 		t.Fatalf("exists=%v status=%v", exists, status)
 	}
+	// The platform deletes asynchronously, so the first call waits rather than reporting success.
+	if err := l.EnsureLoadBalancerDeleted(context.Background(), "c", svc); !isRetry(err) {
+		t.Fatalf("delete = %v, want a retry while the platform finishes deleting", err)
+	}
+	// While it is still listed, a Service on its way out still has something to clean up.
+	gone := svc.DeepCopy()
+	now := metav1.Now()
+	gone.DeletionTimestamp = &now
+	if _, exists, _ := l.GetLoadBalancer(context.Background(), "c", gone); !exists {
+		t.Fatal("a load balancer the platform is still deleting must count as existing for a Service being deleted")
+	}
+	f.finishDeletes()
 	if err := l.EnsureLoadBalancerDeleted(context.Background(), "c", svc); err != nil {
 		t.Fatal(err)
 	}
@@ -873,6 +901,143 @@ func TestDisabledServiceIsSkipped(t *testing.T) {
 	}
 }
 
+func TestServingAServiceAgainForgetsItsDeleteWait(t *testing.T) {
+	// Opting out and back in before the platform finishes leaves an entry behind. It has to be
+	// dropped when the Service is served again, or the next real delete inherits its clock.
+	f := newFake()
+	lb, _ := newEventLB(f, "nc-1")
+	now := time.Now()
+	lb.now = func() time.Time { return now }
+	svc := service(tcp(80, 30080))
+	nodes := []*v1.Node{node("10.0.0.1")}
+	seedBalancer(t, f, svc)
+
+	if err := lb.EnsureLoadBalancerDeleted(context.Background(), "c", svc); !isRetry(err) {
+		t.Fatalf("delete = %v, want a retry while the platform finishes", err)
+	}
+	if len(lb.deletes.seen) != 1 {
+		t.Fatalf("the delete did not start a wait: %v", lb.deletes.seen)
+	}
+
+	svc.Annotations = map[string]string{AnnotationEnabled: "false"}
+	if _, err := lb.EnsureLoadBalancer(context.Background(), "c", svc, nodes); err != nil {
+		t.Fatalf("opting out = %v, want the delete issued without waiting", err)
+	}
+	if len(lb.deletes.seen) != 0 {
+		t.Fatalf("opting out left its own wait behind: %v", lb.deletes.seen)
+	}
+}
+
+func TestAWaitLeftOverFromAnEarlierDeleteIsNotCarriedIntoTheNext(t *testing.T) {
+	// The clock is per Service and in memory, so an entry can outlive the delete it belongs to. If
+	// it did, the next delete would look stalled on its very first attempt, quoting a duration
+	// measured in hours — which is exactly the signal this is supposed to reserve for real stalls.
+	var w deleteWaits
+	start := time.Now()
+	if delay, waiting := w.wait(start, "uid"); delay != 2*time.Second || waiting != 0 {
+		t.Fatalf("first wait = %s after %s, want 2s after 0s", delay, waiting)
+	}
+	if delay, waiting := w.wait(start.Add(6*time.Hour), "uid"); delay != 2*time.Second || waiting != 0 {
+		t.Fatalf("a stale wait was carried over: delay %s, waiting %s, want 2s and 0s", delay, waiting)
+	}
+}
+
+func TestDeletingWaitsBrieflyThenBacksOffAndWarnsWhenItStalls(t *testing.T) {
+	// The platform deletes asynchronously, so the delete waits. The wait has to start short — a
+	// delete that finishes in a second should not cost the caller a full retry interval — and a
+	// delete that never finishes has to stop looking like routine progress, or nothing alerts.
+	f := newFake()
+	lb, recorder := newEventLB(f, "nc-1")
+	now := time.Now()
+	lb.now = func() time.Time { return now }
+	// Two load balancers, so one event per call is distinguishable from one per load balancer.
+	svc := service(tcp(80, 30080), tcp(443, 30443))
+	seedBalancer(t, f, svc)
+	if _, err := f.CreateLoadBalancer(context.Background(), brapi.CreateRequest{
+		Name: loadBalancerNamePrefix(svc) + "tcp-443", Protocol: "tcp", FrontendPort: 443,
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.activate()
+
+	delay := func(err error) time.Duration {
+		t.Helper()
+		var retry *api.RetryError
+		if !errors.As(err, &retry) {
+			t.Fatalf("delete = %v, want a retry while the platform finishes deleting", err)
+		}
+		return retry.RetryAfter()
+	}
+
+	// The clock moves forward with the attempts and the last one is a second short of the minute
+	// threshold. The times are absolute rather than derived from deleteStallAfter: deriving them
+	// moves the probe with the constant and pins nothing.
+	start := now
+	elapsed := []time.Duration{0, 2 * time.Second, 7 * time.Second, 59 * time.Second}
+	want := []time.Duration{2 * time.Second, 5 * time.Second, provisioningRetry, provisioningRetry}
+	for i, expected := range want {
+		now = start.Add(elapsed[i])
+		if got := delay(lb.EnsureLoadBalancerDeleted(context.Background(), "c", svc)); got != expected {
+			t.Fatalf("attempt %d waited %s, want %s", i+1, got, expected)
+		}
+	}
+
+	// Only the first attempt had something live to delete, so only it says so. events() drains the
+	// recorder, so take the whole slice once and assert over it twice.
+	recorded := events(recorder)
+	if got := strings.Count(strings.Join(recorded, "\n"), "Deleting load balancer"); got != 1 {
+		t.Fatalf("\"Deleting load balancer\" events = %d, want exactly one", got)
+	}
+	// Named, so it is not a second copy of the upstream controller's generic event.
+	if !strings.Contains(strings.Join(recorded, "\n"), "tcp-443") {
+		t.Fatalf("the delete event does not name what was deleted: %q", recorded)
+	}
+	for _, event := range recorded {
+		if strings.HasPrefix(event, v1.EventTypeWarning) {
+			t.Fatalf("a delete %s in should not warn yet: %q", elapsed[len(elapsed)-1], event)
+		}
+	}
+
+	// Past the threshold, the same wait is no longer routine.
+	now = start.Add(61 * time.Second)
+	delay(lb.EnsureLoadBalancerDeleted(context.Background(), "c", svc))
+
+	var warned bool
+	for _, event := range events(recorder) {
+		if strings.HasPrefix(event, v1.EventTypeWarning) && strings.Contains(event, "has not finished deleting") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatal("a delete stalled for two minutes must be reported as a warning")
+	}
+
+	// The upstream controller retries a failed delete with a backoff capped at 300s, and the real
+	// gap between two attempts is that plus the work either side of it. A gap that size must not be
+	// mistaken for a stale entry, or a real stall goes quiet for good.
+	for attempt := 2; attempt <= 4; attempt++ {
+		now = now.Add(305 * time.Second)
+		delay(lb.EnsureLoadBalancerDeleted(context.Background(), "c", svc))
+		var warnedAgain bool
+		for _, event := range events(recorder) {
+			if strings.HasPrefix(event, v1.EventTypeWarning) && strings.Contains(event, "has not finished deleting") {
+				warnedAgain = true
+			}
+		}
+		if !warnedAgain {
+			t.Fatalf("attempt %d of a stalled delete went quiet", attempt)
+		}
+	}
+
+	f.finishDeletes()
+	if err := lb.EnsureLoadBalancerDeleted(context.Background(), "c", svc); err != nil {
+		t.Fatalf("delete after the platform finished = %v, want nil", err)
+	}
+	if len(lb.deletes.seen) != 0 {
+		t.Fatalf("the wait for a finished delete was not forgotten: %v", lb.deletes.seen)
+	}
+}
+
 func TestDisablingDeletesExistingLoadBalancersAndEnablingRecreatesThem(t *testing.T) {
 	f := newFake()
 	l := newLB(f)
@@ -889,8 +1054,21 @@ func TestDisablingDeletesExistingLoadBalancersAndEnablingRecreatesThem(t *testin
 		t.Fatalf("setup: want 2 load balancers, got %v", f.names())
 	}
 	svc.Annotations = map[string]string{AnnotationEnabled: "false"}
-	if status, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nodes); err != nil || status == nil || len(status.Ingress) != 0 {
-		t.Fatalf("status = %v, err = %v, want an empty status", status, err)
+	// Nothing on this path holds a finalizer, so disabling issues the deletes and succeeds: a retry
+	// here would make the upstream controller record SyncLoadBalancerFailed for a working opt-out.
+	status, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nodes)
+	if err != nil || status == nil || len(status.Ingress) != 0 {
+		t.Fatalf("status = %v, err = %v, want an empty status and no error", status, err)
+	}
+	// The deletes were issued: the platform now holds them in deleting until it releases them.
+	for _, balancer := range f.balancers {
+		if balancer.Status != brapi.StatusDeleting {
+			t.Fatalf("disabling must issue the delete of %s, status = %s", balancer.Name, balancer.Status)
+		}
+	}
+	f.finishDeletes()
+	if _, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nodes); err != nil {
+		t.Fatalf("a completed opt-out must stay successful, err = %v", err)
 	}
 	if live, _ := f.ListLoadBalancers(context.Background(), loadBalancerNamePrefix(svc), false); len(live) != 0 {
 		t.Fatalf("disabling must delete the load balancers, left: %v", f.names())

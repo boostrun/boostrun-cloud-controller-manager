@@ -2,8 +2,8 @@
 # Installs the Helm chart on the current kind cluster against test/fakeplatform and checks the
 # controller end to end: RBAC, probes and leader election work, a LoadBalancer Service gets an
 # address with the eligible nodes as backends, a node that is not a rental is skipped with a
-# warning event, an unsupported Service is rejected with an event, and deleting the Service
-# removes its load balancers.
+# warning event, an unsupported Service is rejected with an event, another controller publishing
+# its own address is reported, and deleting the Service removes its load balancers.
 #
 # Usage: test/kind/install-test.sh IMAGE   (an image already loaded into the kind cluster)
 set -euo pipefail
@@ -97,6 +97,20 @@ skipped_event() { kubectl get events --field-selector involvedObject.name=web -o
 	jq -e --arg ip "$SKIPPED" '[.items[] | select(.reason == "LoadBalancerNodesSkipped") | .message] | any(contains($ip))'; }
 waitfor 60 "LoadBalancerNodesSkipped event naming $SKIPPED" skipped_event
 
+# Another controller publishing its own address over ours is the failure this controller cannot see
+# for itself: the upstream controller compares spec and the node set, and never looks at status. The
+# reporter watches status, so the overwrite is reported instead of going unnoticed.
+WEB_IP=$(kubectl get svc web -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+kubectl patch svc web --subresource=status --type=merge \
+	-p '{"status":{"loadBalancer":{"ingress":[{"ip":"192.0.2.7"}]}}}' >/dev/null
+foreign_reported() { kubectl get events --field-selector involvedObject.name=web -o json |
+	jq -e --arg ip "192.0.2.7" --arg ours "$WEB_IP" \
+	'[.items[] | select(.reason == "LoadBalancerForeignIP") | .message] | any(contains($ip) and contains($ours))'; }
+waitfor 60 "LoadBalancerForeignIP event naming 192.0.2.7 and $WEB_IP" foreign_reported
+echo "ok: another controller's address is reported on the Service"
+kubectl patch svc web --subresource=status --type=merge \
+	-p "{\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"$WEB_IP\"}]}}}" >/dev/null
+
 # Source ranges can't be enforced, so adding them to a serving Service disables its load balancers
 # until they are removed.
 web_enabled() { state | jq -e --arg p "k8s-$UID_-" --argjson want "$1" \
@@ -124,7 +138,73 @@ state | jq -e --arg p "k8s-$RESTRICTED_UID-" '[.[] | select(.name | startswith($
 	fail "Service restricted got platform load balancers"
 echo "ok: Service restricted has no platform load balancers"
 
-kubectl delete svc web restricted --wait=true
+# A Service that names our class is served by the class controller; the upstream controller only
+# serves Services without a class.
+kubectl apply -f - <<YAML
+apiVersion: v1
+kind: Service
+metadata: {name: classed, namespace: default}
+spec:
+  type: LoadBalancer
+  loadBalancerClass: boostrun.com/netris
+  selector: {app: echo}
+  ports: [{port: 80, targetPort: 8080}]
+YAML
+classed_ip() { kubectl get svc classed -o jsonpath='{.status.loadBalancer.ingress[0].ip}' | grep -q .; }
+waitfor 120 "EXTERNAL-IP on Service classed" classed_ip
+CLASSED_UID=$(kubectl get svc classed -o jsonpath='{.metadata.uid}')
+classed_served() { state | jq -e --arg p "k8s-$CLASSED_UID-" --arg rental "$RENTAL" '
+	[.[] | select(.name | startswith($p))] as $lbs
+	| ($lbs | length) == 1 and $lbs[0].status == "active"
+	and [$lbs[0].backends[].internal_ip] == [$rental]'; }
+waitfor 60 "the class controller's load balancer for Service classed" classed_served
+# Both controllers name load balancers the same way, so the finalizer is what proves which one
+# acted: the class controller uses its own, and never the upstream controller's.
+classed_owned() {
+	finalizers=$(kubectl get svc classed -o jsonpath='{.metadata.finalizers}')
+	echo "$finalizers" | grep -q 'boostrun.com/load-balancer-cleanup' &&
+		! echo "$finalizers" | grep -q 'service.kubernetes.io/load-balancer-cleanup'
+}
+waitfor 60 "the class controller's finalizer on Service classed" classed_owned
+echo "ok: Service classed served by the class controller"
+
+# Opting a classed Service out deletes its load balancer, clears the address it advertised, and
+# drops the finalizer. Nothing else serves this class, so the Service is left with no address until
+# the annotation is removed; the controller says so rather than leaving it pending unexplained.
+kubectl annotate svc classed loadbalancer.boostrun.com/enabled=false --overwrite >/dev/null
+opted_out_reported() { kubectl get events --field-selector involvedObject.name=classed -o json |
+	jq -e '[.items[] | select(.reason == "LoadBalancerOptedOut") | .message] | any(contains("boostrun.com/netris"))'; }
+waitfor 60 "LoadBalancerOptedOut event on Service classed" opted_out_reported
+classed_released() {
+	[ -z "$(kubectl get svc classed -o jsonpath='{.status.loadBalancer.ingress[*].ip}')" ] &&
+		[ -z "$(kubectl get svc classed -o jsonpath='{.metadata.finalizers}')" ]
+}
+waitfor 60 "Service classed released after opting out" classed_released
+classed_gone() { state | jq -e --arg p "k8s-$CLASSED_UID-" '[.[] | select(.name | startswith($p))] | length == 0' >/dev/null; }
+waitfor 60 "the class controller's load balancer for Service classed to be deleted" classed_gone
+echo "ok: opting a classed Service out releases it and clears its address"
+
+# A Service that names another controller's class is left alone, with no finalizer to block it.
+kubectl apply -f - <<YAML
+apiVersion: v1
+kind: Service
+metadata: {name: otherclass, namespace: default}
+spec:
+  type: LoadBalancer
+  loadBalancerClass: example.com/other
+  selector: {app: echo}
+  ports: [{port: 80, targetPort: 8080}]
+YAML
+OTHER_UID=$(kubectl get svc otherclass -o jsonpath='{.metadata.uid}')
+sleep 10
+state | jq -e --arg p "k8s-$OTHER_UID-" '[.[] | select(.name | startswith($p))] | length == 0' >/dev/null ||
+	fail "Service otherclass got a platform load balancer"
+[ -z "$(kubectl get svc otherclass -o jsonpath='{.metadata.finalizers}')" ] ||
+	fail "Service otherclass was given a cleanup finalizer"
+echo "ok: Service otherclass left to its own controller"
+
+kubectl delete svc web restricted classed otherclass --wait=true --timeout=60s ||
+	fail "Services stuck terminating: a finalizer was not removed"
 gone() { state | jq -e 'length == 0'; }
 waitfor 60 "every platform load balancer deleted" gone
 

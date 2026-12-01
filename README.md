@@ -201,8 +201,8 @@ balancer listed as `deleting` until the fabric has released it — so the finali
 controller holds it, comes off only once the load balancer is really gone. A finalizer that came off
 on the accepted request would leave a load balancer billing with nothing left to retry it. The
 retry backs off, and after a minute the Service reports a `Warning` instead of routine progress, so a
-delete that is not completing is something alerting can see. A Service that stays `Terminating` therefore means the delete has not completed, and that is
-worth looking at. If the controller is not running when such a Service is deleted, it stays
+delete that is not completing is something alerting can see. A Service that stays `Terminating`
+therefore means the delete has not completed, and that is worth looking at. If the controller is not running when such a Service is deleted, it stays
 `Terminating` too. Remove the finalizer with
 `kubectl patch service <name> --type=merge -p '{"metadata":{"finalizers":null}}'`, then delete its
 load balancers in the platform, because nothing else will.

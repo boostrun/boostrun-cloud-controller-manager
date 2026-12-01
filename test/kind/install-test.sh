@@ -102,11 +102,11 @@ waitfor 60 "LoadBalancerNodesSkipped event naming $SKIPPED" skipped_event
 # reporter watches status, so the overwrite is reported instead of going unnoticed.
 WEB_IP=$(kubectl get svc web -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
 kubectl patch svc web --subresource=status --type=merge \
-	-p '{"status":{"loadBalancer":{"ingress":[{"ip":"198.51.100.7"}]}}}' >/dev/null
+	-p '{"status":{"loadBalancer":{"ingress":[{"ip":"192.0.2.7"}]}}}' >/dev/null
 foreign_reported() { kubectl get events --field-selector involvedObject.name=web -o json |
-	jq -e --arg ip "198.51.100.7" --arg ours "$WEB_IP" \
+	jq -e --arg ip "192.0.2.7" --arg ours "$WEB_IP" \
 	'[.items[] | select(.reason == "LoadBalancerForeignIP") | .message] | any(contains($ip) and contains($ours))'; }
-waitfor 60 "LoadBalancerForeignIP event naming 198.51.100.7 and $WEB_IP" foreign_reported
+waitfor 60 "LoadBalancerForeignIP event naming 192.0.2.7 and $WEB_IP" foreign_reported
 echo "ok: another controller's address is reported on the Service"
 kubectl patch svc web --subresource=status --type=merge \
 	-p "{\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"$WEB_IP\"}]}}}" >/dev/null

@@ -215,7 +215,11 @@ func (c *ClassController) syncService(ctx context.Context, key string) error {
 		// Opted out with the annotation. For an unclassed Service another controller picks it up;
 		// for a classed one nothing does, because no other controller serves this class, so say so
 		// rather than leaving the Service pending with no explanation.
-		if hasClassFinalizer(service) {
+		pending, err := c.lb.LoadBalancersPending(ctx, service)
+		if err != nil {
+			return err
+		}
+		if hasClassFinalizer(service) && pending {
 			c.lb.event(service, v1.EventTypeNormal, reasonOptedOut, fmt.Sprintf(
 				"%s is \"false\", so the BoostRun load balancer is being deleted; no controller serves "+
 					"loadBalancerClass %s, so this Service has no external address until the annotation is "+
@@ -262,26 +266,21 @@ func (c *ClassController) release(ctx context.Context, service *v1.Service) erro
 	// re-sync it until some unrelated change. Hand the Service over instead.
 	if service.DeletionTimestamp == nil && service.Spec.Type == v1.ServiceTypeLoadBalancer &&
 		service.Spec.LoadBalancerClass == nil {
+		klog.V(2).Infof("service %s/%s: class removed, handing it back to the upstream controller",
+			service.Namespace, service.Name)
+		c.lb.event(service, v1.EventTypeNormal, "LoadBalancerHandedOver",
+			"loadBalancerClass was removed, so the load balancers are left in place for the upstream "+
+				"controller, which adopts them by name")
 		return c.removeFinalizer(service)
 	}
-	c.lb.event(service, v1.EventTypeNormal, "DeletingLoadBalancer", "Deleting load balancer")
+	// This waits for the platform to finish deleting and returns a retry until it has, so the
+	// finalizer below is only reached once the load balancers are really gone.
 	if err := c.lb.EnsureLoadBalancerDeleted(ctx, c.clusterName, service); err != nil {
-		c.lb.event(service, v1.EventTypeWarning, "SyncLoadBalancerFailed", "Error syncing load balancer: "+err.Error())
+		var retry *api.RetryError
+		if !errors.As(err, &retry) {
+			c.lb.event(service, v1.EventTypeWarning, "SyncLoadBalancerFailed", "Error syncing load balancer: "+err.Error())
+		}
 		return err
-	}
-	// The platform deletes asynchronously: it keeps the load balancer listed as deleting until the
-	// fabric has released it. Holding the finalizer until then means a delete that stalls leaves a
-	// Service that says so, which someone can look at, instead of a load balancer that bills with
-	// nothing left to retry it.
-	released, err := c.lb.LoadBalancersReleased(ctx, service)
-	if err != nil {
-		c.lb.event(service, v1.EventTypeWarning, "SyncLoadBalancerFailed", "Error syncing load balancer: "+err.Error())
-		return err
-	}
-	if !released {
-		c.lb.event(service, v1.EventTypeNormal, "DeletingLoadBalancer",
-			"Waiting for the platform to finish deleting the load balancer")
-		return api.NewRetryError("waiting for the platform to finish deleting the load balancer", provisioningRetry)
 	}
 	if service.DeletionTimestamp == nil {
 		// The address is gone, so stop advertising it. Nothing else would: this controller does

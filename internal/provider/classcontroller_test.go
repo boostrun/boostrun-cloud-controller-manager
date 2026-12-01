@@ -13,7 +13,6 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/client-go/util/workqueue"
 	servicehelper "k8s.io/cloud-provider/service/helpers"
 
 	"github.com/boostrun/boostrun-cloud-controller-manager/internal/brapi"
@@ -202,6 +201,27 @@ func TestClassControllerHandsALiveUnclassedServiceToTheUpstreamController(t *tes
 	}
 }
 
+func TestClassControllerReleasesAServiceThatMovedToAnotherClass(t *testing.T) {
+	// The hand-over above is for a Service that lost its class and went back to the upstream
+	// controller. A Service that moved to a *different* class is served by another controller
+	// instead, so this controller's load balancers have to go: nobody else will delete them, and
+	// the other controller will not adopt them because it names its own.
+	svc := classedService("io.cilium/l2-announcer", tcp(80, 30080))
+	svc.Finalizers = []string{classFinalizer}
+	svc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: "203.0.113.10"}}
+	f := newFake()
+	seedBalancer(t, f, svc)
+	controller, client := newTestClassController(t, f, svc)
+
+	releaseService(t, controller, f, "prod/web")
+	if got := f.names(); len(got) != 0 {
+		t.Fatalf("load balancers left: %v, want them released when the class moved to another controller", got)
+	}
+	if got := liveService(t, client).Finalizers; len(got) != 0 {
+		t.Fatalf("finalizers = %v", got)
+	}
+}
+
 func TestReleaseHoldsTheFinalizerUntilThePlatformFinishesDeleting(t *testing.T) {
 	// The platform deletes asynchronously and keeps the load balancer listed as deleting until the
 	// fabric has released it. Dropping the finalizer on the accepted delete would leave a load
@@ -261,7 +281,8 @@ func TestClassControllerDropsTheFinalizerWhenOptedOut(t *testing.T) {
 	svc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: "203.0.113.10"}}
 	f := newFake()
 	seedBalancer(t, f, svc)
-	controller, client := newTestClassController(t, f, svc)
+	lb, recorder := newEventLB(f, "nc-1")
+	controller, client := newTestClassControllerWith(t, lb, svc)
 
 	releaseService(t, controller, f, "prod/web")
 	if got := f.names(); len(got) != 0 {
@@ -272,6 +293,20 @@ func TestClassControllerDropsTheFinalizerWhenOptedOut(t *testing.T) {
 	}
 	if got := liveService(t, client).Status.LoadBalancer.Ingress; len(got) != 0 {
 		t.Fatalf("ingress = %v", got)
+	}
+	// Nothing else serves this class, so the Service is left with no address: say so, or it looks
+	// like the controller simply stopped working.
+	var optedOut int
+	for _, event := range events(recorder) {
+		if strings.Contains(event, reasonOptedOut) {
+			optedOut++
+			if !strings.Contains(event, LoadBalancerClass) {
+				t.Fatalf("the opt-out event does not name the class that nothing serves: %q", event)
+			}
+		}
+	}
+	if optedOut != 1 {
+		t.Fatalf("LoadBalancerOptedOut events = %d, want exactly one", optedOut)
 	}
 }
 
@@ -480,10 +515,24 @@ func TestReporterIsSilentForAServiceWeDoNotServe(t *testing.T) {
 	}
 }
 
+func TestReporterIgnoresAServiceThatIsGone(t *testing.T) {
+	// A Service can be deleted between the status write that queued it and the sync. That is not
+	// a failure: retrying it would spin on a key that will never resolve.
+	reporter, recorder := newTestReporter(t, newFake())
+
+	if err := reporter.checkService(context.Background(), "prod/web"); err != nil {
+		t.Fatalf("checking a Service that no longer exists = %v, want it ignored", err)
+	}
+	if got := events(recorder); len(got) != 0 {
+		t.Fatalf("events = %v, want none", got)
+	}
+}
+
 func TestReporterWatchesStatusAndNothingElse(t *testing.T) {
+	// No objects: this exercises the predicate directly, and seeding the informer would race the
+	// startup Add against the queue length assertions below.
 	before := service(tcp(80, 30080))
-	reporter, _ := newTestReporter(t, newFake(), before)
-	drainQueueOf(reporter.queue)
+	reporter, _ := newTestReporter(t, newFake())
 
 	specced := before.DeepCopy()
 	specced.Spec.Ports[0].Port = 8080
@@ -500,15 +549,39 @@ func TestReporterWatchesStatusAndNothingElse(t *testing.T) {
 	}
 }
 
-func TestReporterIgnoresServicesWithoutAnExternalAddress(t *testing.T) {
+func TestReporterIgnoresServicesThatCannotHaveAForeignAddress(t *testing.T) {
+	reporter, _ := newTestReporter(t, newFake())
+
 	clusterIP := service(tcp(80, 30080))
 	clusterIP.Spec.Type = v1.ServiceTypeClusterIP
-	reporter, _ := newTestReporter(t, newFake(), clusterIP)
-	drainQueueOf(reporter.queue)
-
 	reporter.enqueue(clusterIP)
 	if got := reporter.queue.Len(); got != 0 {
 		t.Fatalf("a ClusterIP Service queued %d time(s)", got)
+	}
+
+	// A LoadBalancer that is publishing nothing has nothing to disagree about, and clearing an
+	// address is the most common status write there is: queueing it would cost a platform call
+	// per release for no possible finding.
+	unaddressed := service(tcp(80, 30080))
+	reporter.enqueue(unaddressed)
+	if got := reporter.queue.Len(); got != 0 {
+		t.Fatalf("a LoadBalancer with no address queued %d time(s)", got)
+	}
+
+	deleting := service(tcp(80, 30080))
+	now := metav1.Now()
+	deleting.DeletionTimestamp = &now
+	deleting.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: "192.0.2.10"}}
+	reporter.enqueue(deleting)
+	if got := reporter.queue.Len(); got != 0 {
+		t.Fatalf("a Service being deleted queued %d time(s)", got)
+	}
+
+	addressed := service(tcp(80, 30080))
+	addressed.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: "192.0.2.10"}}
+	reporter.enqueue(addressed)
+	if got := reporter.queue.Len(); got != 1 {
+		t.Fatalf("a LoadBalancer publishing an address queued %d time(s), want 1", got)
 	}
 }
 
@@ -572,16 +645,6 @@ func newTestReporter(t *testing.T, f *fakeAPI, objects ...runtime.Object) (*Repo
 	factory.Start(stop)
 	factory.WaitForCacheSync(stop)
 	return reporter, recorder
-}
-
-func drainQueueOf(queue workqueue.TypedRateLimitingInterface[string]) {
-	for queue.Len() > 0 {
-		key, shutdown := queue.Get()
-		if shutdown {
-			return
-		}
-		queue.Done(key)
-	}
 }
 
 func seedBalancer(t *testing.T, f *fakeAPI, svc *v1.Service) {

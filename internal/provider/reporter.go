@@ -138,12 +138,22 @@ func (r *Reporter) checkService(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	// Only a Service that is meant to have an external address can disagree about which one.
-	if service.Spec.Type != v1.ServiceTypeLoadBalancer || service.DeletionTimestamp != nil {
+	// Only a Service that is meant to have an external address, and has one, can disagree about
+	// which one. Re-checked here because the Service may have changed since it was queued.
+	if !reportsForeignIP(service) {
 		return nil
 	}
 	// The informer's copy is shared; the provider takes a *v1.Service.
 	return r.lb.CheckForeignIP(ctx, service.DeepCopy())
+}
+
+// reportsForeignIP reports whether the Service is worth a platform call: it has to be a
+// LoadBalancer that is not being deleted, and it has to be publishing an address. An address that
+// is being cleared is not a disagreement with anyone, and most status writes are exactly that.
+func reportsForeignIP(service *v1.Service) bool {
+	return service.Spec.Type == v1.ServiceTypeLoadBalancer &&
+		service.DeletionTimestamp == nil &&
+		len(service.Status.LoadBalancer.Ingress) > 0
 }
 
 func (r *Reporter) enqueue(obj interface{}) {
@@ -153,7 +163,7 @@ func (r *Reporter) enqueue(obj interface{}) {
 	}
 	// Filter here, not in the informer handler, so a Service that can never have an external
 	// address never reaches the queue: the informer hands us every Service in the cluster.
-	if service.Spec.Type != v1.ServiceTypeLoadBalancer || service.DeletionTimestamp != nil {
+	if !reportsForeignIP(service) {
 		return
 	}
 	key, err := cache.DeletionHandlingMetaNamespaceKeyFunc(obj)

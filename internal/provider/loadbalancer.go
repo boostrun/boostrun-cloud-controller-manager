@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	cloudprovider "k8s.io/cloud-provider"
 	"k8s.io/cloud-provider/api"
@@ -84,6 +85,10 @@ type loadBalancers struct {
 	// recorder reports problems on the Service; nil until Initialize runs (and in tests).
 	recorder record.EventRecorder
 
+	// deletes remembers how long each Service has been waiting for the platform to release its
+	// load balancers, so the retry can start short and a stalled delete can be reported as such.
+	deletes deleteWaits
+
 	clustersMu      sync.Mutex
 	clusters        []brapi.NetworkCluster
 	clustersFetched time.Time
@@ -136,12 +141,20 @@ func (l *loadBalancers) warnForeignIP(service *v1.Service, balancers []brapi.Loa
 	if len(foreign) == 0 {
 		return
 	}
+	// The remedy depends on who else would serve the Service. Opting out of a classed Service
+	// leaves it served by nobody, because no other controller serves this class, so telling the
+	// user to opt out would take their address away and leave them with no explanation.
+	remedy := fmt.Sprintf("set the %s annotation to \"false\" to delete the BoostRun load balancer "+
+		"and leave the Service to the other controller", AnnotationEnabled)
+	if classed(service) {
+		remedy = fmt.Sprintf("change loadBalancerClass %s if the other controller should serve it, "+
+			"or stop the other controller from claiming it", LoadBalancerClass)
+	}
 	l.warn(service, reasonForeignIP, fmt.Sprintf(
 		"another load balancer controller is publishing EXTERNAL-IP %s for this Service, but its "+
 			"BoostRun load balancer is %s, so traffic sent to the published address does not reach it; "+
-			"stop the other controller from claiming this Service, or set the %s annotation to \"false\" "+
-			"to delete the BoostRun load balancer and leave the Service to the other controller",
-		strings.Join(foreign, ", "), ours, AnnotationEnabled))
+			"stop the other controller from claiming this Service, or %s",
+		strings.Join(foreign, ", "), ours, remedy))
 }
 
 var _ cloudprovider.LoadBalancer = (*loadBalancers)(nil)
@@ -181,7 +194,12 @@ func (l *loadBalancers) GetLoadBalancerName(_ context.Context, _ string, service
 }
 
 func (l *loadBalancers) GetLoadBalancer(ctx context.Context, _ string, service *v1.Service) (*v1.LoadBalancerStatus, bool, error) {
-	existing, err := l.api.ListLoadBalancers(ctx, loadBalancerNamePrefix(service), false)
+	// A Service that is going away still has load balancers that need cleaning up, and ones the
+	// platform is already deleting count. The upstream controller only calls
+	// EnsureLoadBalancerDeleted when this reports the load balancer exists, so hiding a deleting
+	// one would let it drop the finalizer before the fabric has released it — the leak this
+	// provider is supposed to prevent.
+	existing, err := l.api.ListLoadBalancers(ctx, loadBalancerNamePrefix(service), l.goingAway(service))
 	if err != nil {
 		return nil, false, wrapAPIError("listing load balancers", err)
 	}
@@ -189,6 +207,15 @@ func (l *loadBalancers) GetLoadBalancer(ctx context.Context, _ string, service *
 		return nil, false, nil
 	}
 	return statusFor(existing), true, nil
+}
+
+// goingAway reports whether the Service is on its way out of load balancing, so the load
+// balancers it still has are ones to delete rather than ones to serve. A live Service that is
+// being re-enabled is not going away: it wants fresh load balancers, not the deleting ones.
+func (l *loadBalancers) goingAway(service *v1.Service) bool {
+	return service.DeletionTimestamp != nil ||
+		service.Spec.Type != v1.ServiceTypeLoadBalancer ||
+		!l.managed(service)
 }
 
 // managed reports whether this controller serves the Service. Services are managed unless the
@@ -375,17 +402,122 @@ func (l *loadBalancers) UpdateLoadBalancer(ctx context.Context, clusterName stri
 }
 
 func (l *loadBalancers) EnsureLoadBalancerDeleted(ctx context.Context, _ string, service *v1.Service) error {
-	existing, err := l.api.ListLoadBalancers(ctx, loadBalancerNamePrefix(service), false)
+	// includeDeleting, so a repeat call sees the ones already on their way out and does not ask
+	// the platform to delete them twice.
+	existing, err := l.api.ListLoadBalancers(ctx, loadBalancerNamePrefix(service), true)
 	if err != nil {
 		return wrapAPIError("listing load balancers", err)
 	}
+	deleted := false
 	for _, balancer := range existing {
+		if balancer.Status == brapi.StatusDeleting {
+			continue
+		}
 		if err := l.api.DeleteLoadBalancer(ctx, balancer.ID); err != nil && !brapi.IsNotFound(err) {
 			return wrapAPIError("deleting load balancer "+balancer.Name, err)
 		}
+		deleted = true
 		klog.V(2).Infof("service %s/%s: deleted load balancer %s", service.Namespace, service.Name, balancer.Name)
 	}
-	return nil
+	if deleted {
+		l.event(service, v1.EventTypeNormal, "DeletingLoadBalancer", "Deleting load balancer")
+	}
+	// The platform deletes asynchronously: it keeps the load balancer listed as deleting until the
+	// fabric has released it. Returning here would let the caller drop its finalizer and lose the
+	// only thing that would retry, leaving a load balancer billing with no Service behind it.
+	released, err := l.LoadBalancersReleased(ctx, service)
+	if err != nil {
+		return err
+	}
+	if released {
+		l.deletes.done(service.UID)
+		return nil
+	}
+	delay, waiting := l.deletes.wait(service.UID)
+	if waiting > deleteStallAfter {
+		// Routine progress stops being routine: say so as a warning, so alerting keyed on warnings
+		// sees a delete that is not completing instead of a Service that is quietly stuck.
+		l.event(service, v1.EventTypeWarning, "DeletingLoadBalancer", fmt.Sprintf(
+			"the platform has not finished deleting the load balancer after %s; it is still listed as "+
+				"deleting, so the Service cannot finish deleting until it is released — check the load "+
+				"balancer on the platform", waiting.Round(time.Second)))
+	} else {
+		l.event(service, v1.EventTypeNormal, "DeletingLoadBalancer",
+			"Waiting for the platform to finish deleting the load balancer")
+	}
+	// The upstream service controller wraps this error with %v, so it loses the type and falls back
+	// to its own exponential backoff; the class controller honours the delay. The wait and the
+	// warning above are what matter, and both happen here rather than in either caller.
+	return api.NewRetryError("waiting for the platform to finish deleting the load balancer", delay)
+}
+
+// deleteStallAfter is how long a delete may look like routine progress before it is reported as a
+// warning. The platform releases a load balancer in about ten seconds, so a minute is well past
+// anything normal.
+const deleteStallAfter = time.Minute
+
+// deleteWaits remembers, per Service, how long its load balancers have been waiting for the
+// platform to release them. It exists so the retry can start short — a fast delete should not cost
+// the caller a full retry interval — and back off from there.
+type deleteWaits struct {
+	mu   sync.Mutex
+	seen map[types.UID]*deleteWait
+}
+
+type deleteWait struct {
+	first time.Time
+	count int
+}
+
+// wait records one more wait for the Service and returns the delay before the next attempt and how
+// long it has been waiting.
+func (w *deleteWaits) wait(uid types.UID) (time.Duration, time.Duration) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.seen == nil {
+		w.seen = make(map[types.UID]*deleteWait)
+	}
+	entry, ok := w.seen[uid]
+	if !ok {
+		entry = &deleteWait{first: time.Now()}
+		w.seen[uid] = entry
+	}
+	entry.count++
+	delay := deleteRetryDelays[len(deleteRetryDelays)-1]
+	if entry.count <= len(deleteRetryDelays) {
+		delay = deleteRetryDelays[entry.count-1]
+	}
+	return delay, time.Since(entry.first)
+}
+
+// done forgets a Service whose load balancers are gone.
+func (w *deleteWaits) done(uid types.UID) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.seen, uid)
+}
+
+// deleteRetryDelays is the wait before each attempt: short first, because most deletes finish
+// quickly, then the platform's own cadence.
+var deleteRetryDelays = []time.Duration{
+	2 * time.Second,
+	5 * time.Second,
+	provisioningRetry,
+}
+
+// LoadBalancersPending reports whether the Service still has a load balancer the platform is not
+// already deleting, so a caller can tell a first release from a repeat.
+func (l *loadBalancers) LoadBalancersPending(ctx context.Context, service *v1.Service) (bool, error) {
+	existing, err := l.api.ListLoadBalancers(ctx, loadBalancerNamePrefix(service), true)
+	if err != nil {
+		return false, wrapAPIError("listing load balancers", err)
+	}
+	for _, balancer := range existing {
+		if balancer.Status != brapi.StatusDeleting {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // LoadBalancersReleased reports whether the platform has finished deleting every load balancer of

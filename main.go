@@ -1,10 +1,11 @@
 // Command boostrun-cloud-controller-manager is a cloud-controller-manager that provides Services of
 // type LoadBalancer through the BoostRun platform load balancer API.
 //
-// It runs two controllers: service-lb-controller, the upstream one, which serves Services whose
-// loadBalancerClass is unset, and boostrun-class-service-controller, which serves Services that
-// ask for it with loadBalancerClass: boostrun.com/netris. The platform does not implement node
-// lifecycle, zones or routes, so no other controller is enabled.
+// It runs three controllers: service-lb-controller, the upstream one, which serves Services whose
+// loadBalancerClass is unset; boostrun-class-service-controller, which serves Services that ask for
+// it with loadBalancerClass: boostrun.com/netris; and boostrun-foreign-ip-reporter, which reports a
+// Service whose published address belongs to another load balancer controller. The platform does
+// not implement node lifecycle, zones or routes, so no other controller is enabled.
 package main
 
 import (

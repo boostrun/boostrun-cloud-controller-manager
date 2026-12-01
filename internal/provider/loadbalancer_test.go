@@ -384,6 +384,18 @@ func TestDeleteAndGet(t *testing.T) {
 	if status, exists, _ := l.GetLoadBalancer(context.Background(), "c", svc); !exists || status.Ingress[0].IP == "" {
 		t.Fatalf("exists=%v status=%v", exists, status)
 	}
+	// The platform deletes asynchronously, so the first call waits rather than reporting success.
+	if err := l.EnsureLoadBalancerDeleted(context.Background(), "c", svc); !isRetry(err) {
+		t.Fatalf("delete = %v, want a retry while the platform finishes deleting", err)
+	}
+	// While it is still listed, a Service on its way out still has something to clean up.
+	gone := svc.DeepCopy()
+	now := metav1.Now()
+	gone.DeletionTimestamp = &now
+	if _, exists, _ := l.GetLoadBalancer(context.Background(), "c", gone); !exists {
+		t.Fatal("a load balancer the platform is still deleting must count as existing for a Service being deleted")
+	}
+	f.finishDeletes()
 	if err := l.EnsureLoadBalancerDeleted(context.Background(), "c", svc); err != nil {
 		t.Fatal(err)
 	}
@@ -887,6 +899,66 @@ func TestDisabledServiceIsSkipped(t *testing.T) {
 	}
 }
 
+func TestDeletingWaitsBrieflyThenBacksOffAndWarnsWhenItStalls(t *testing.T) {
+	// The platform deletes asynchronously, so the delete waits. The wait has to start short — a
+	// delete that finishes in a second should not cost the caller a full retry interval — and a
+	// delete that never finishes has to stop looking like routine progress, or nothing alerts.
+	f := newFake()
+	lb, recorder := newEventLB(f, "nc-1")
+	svc := service(tcp(80, 30080))
+	seedBalancer(t, f, svc)
+
+	delay := func(err error) time.Duration {
+		t.Helper()
+		var retry *api.RetryError
+		if !errors.As(err, &retry) {
+			t.Fatalf("delete = %v, want a retry while the platform finishes deleting", err)
+		}
+		return retry.RetryAfter()
+	}
+
+	want := []time.Duration{2 * time.Second, 5 * time.Second, provisioningRetry, provisioningRetry}
+	for i, expected := range want {
+		if got := delay(lb.EnsureLoadBalancerDeleted(context.Background(), "c", svc)); got != expected {
+			t.Fatalf("attempt %d waited %s, want %s", i+1, got, expected)
+		}
+	}
+
+	// Only the first attempt had something live to delete, so only it says so.
+	if got := strings.Count(strings.Join(events(recorder), "\n"), "Deleting load balancer"); got != 1 {
+		t.Fatalf("\"Deleting load balancer\" events = %d, want exactly one", got)
+	}
+	for _, event := range events(recorder) {
+		if strings.HasPrefix(event, v1.EventTypeWarning) {
+			t.Fatalf("a %s delete should not warn yet: %q", 3*time.Second, event)
+		}
+	}
+
+	// Two minutes in, the same wait is no longer routine.
+	lb.deletes.mu.Lock()
+	lb.deletes.seen[svc.UID].first = time.Now().Add(-2 * time.Minute)
+	lb.deletes.mu.Unlock()
+	delay(lb.EnsureLoadBalancerDeleted(context.Background(), "c", svc))
+
+	var warned bool
+	for _, event := range events(recorder) {
+		if strings.HasPrefix(event, v1.EventTypeWarning) && strings.Contains(event, "has not finished deleting") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatal("a delete stalled for two minutes must be reported as a warning")
+	}
+
+	f.finishDeletes()
+	if err := lb.EnsureLoadBalancerDeleted(context.Background(), "c", svc); err != nil {
+		t.Fatalf("delete after the platform finished = %v, want nil", err)
+	}
+	if len(lb.deletes.seen) != 0 {
+		t.Fatalf("the wait for a finished delete was not forgotten: %v", lb.deletes.seen)
+	}
+}
+
 func TestDisablingDeletesExistingLoadBalancersAndEnablingRecreatesThem(t *testing.T) {
 	f := newFake()
 	l := newLB(f)
@@ -903,6 +975,11 @@ func TestDisablingDeletesExistingLoadBalancersAndEnablingRecreatesThem(t *testin
 		t.Fatalf("setup: want 2 load balancers, got %v", f.names())
 	}
 	svc.Annotations = map[string]string{AnnotationEnabled: "false"}
+	// Disabling deletes, and deleting waits for the platform, so the first pass is a retry.
+	if _, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nodes); !isRetry(err) {
+		t.Fatalf("disabling = %v, want a retry while the platform finishes deleting", err)
+	}
+	f.finishDeletes()
 	if status, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nodes); err != nil || status == nil || len(status.Ingress) != 0 {
 		t.Fatalf("status = %v, err = %v, want an empty status", status, err)
 	}

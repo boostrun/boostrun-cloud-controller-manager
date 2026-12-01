@@ -170,7 +170,8 @@ kubectl -n kube-system logs -l app.kubernetes.io/name=boostrun-cloud-controller-
 | `You have reached the limit` | Your organization has no load balancers left. Each Service port uses one. |
 | `requested address ... is not available` | The `spec.loadBalancerIP` address is taken or isn't yours. |
 | `platform API returned 401` or `403` | The API key is wrong, revoked, or lacks the `load-balancer` role. |
-| `another load balancer controller is publishing EXTERNAL-IP` | Two controllers serve this Service. Stop the other one claiming it, or set `enabled: "false"` to delete the BoostRun load balancer. |
+| `another load balancer controller is publishing EXTERNAL-IP` | Two controllers serve this Service. Stop the other one claiming it, or set `enabled: "false"` to delete the BoostRun load balancer — but not on a classed Service, where nothing else would serve it. |
+| `the platform has not finished deleting the load balancer` | The delete is stalled, not merely slow. Check the load balancer on the platform. |
 | Service stuck in `Terminating` | It holds a finalizer that needs the controller. See Upgrade and uninstall. |
 
 If nothing happens at all, the Service has a `loadBalancerClass` this controller does not serve, or
@@ -188,12 +189,21 @@ and an image built before those controllers existed does not know the names, so 
 Delete your LoadBalancer Services before uninstalling. Otherwise their load balancers keep running,
 and keep being billed, until you delete them in the platform.
 
-A Service with a `loadBalancerClass` of `boostrun.com/netris` holds the
-`boostrun.com/load-balancer-cleanup` finalizer, which is released only once the platform has
-finished deleting the load balancers — the delete is asynchronous, and a finalizer that came off
-early would leave a load balancer billing with nothing left to retry it. So a Service that stays
-`Terminating` means the delete has not completed, and that is worth looking at. If the controller is
-not running when such a Service is deleted, it stays `Terminating` too. Remove the finalizer with
+Removing `loadBalancerClass` from a live Service hands it back to the upstream controller rather
+than deleting its load balancers: that controller finds them by name and adopts them, so deleting
+them would take the Service down and nothing would put it back. The Service reports
+`LoadBalancerHandedOver` when this happens. It relies on `service-lb-controller` being enabled,
+which it is by default; drop it from `--controllers` and a handed-over Service keeps load
+balancers nothing manages.
+
+Deleting a Service waits for the platform. The delete is asynchronous — the platform keeps the load
+balancer listed as `deleting` until the fabric has released it — so the finalizer, whichever
+controller holds it, comes off only once the load balancer is really gone. A finalizer that came off
+on the accepted request would leave a load balancer billing with nothing left to retry it. The
+retry backs off, and after a minute the Service reports a `Warning` instead of routine progress, so a
+delete that is not completing is something alerting can see. A Service that stays `Terminating` therefore means the delete has not completed, and that is
+worth looking at. If the controller is not running when such a Service is deleted, it stays
+`Terminating` too. Remove the finalizer with
 `kubectl patch service <name> --type=merge -p '{"metadata":{"finalizers":null}}'`, then delete its
 load balancers in the platform, because nothing else will.
 

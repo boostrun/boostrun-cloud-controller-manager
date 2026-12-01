@@ -48,7 +48,7 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --cloud-provider=boostrun
-            - --controllers=service-lb-controller
+            - --controllers=service-lb-controller,boostrun-class-service-controller
             - --cluster-name={{ required "clusterName is required" .Values.clusterName }}
             - --leader-elect=true
             - --leader-elect-resource-name={{ include "bccm.fullname" . }}

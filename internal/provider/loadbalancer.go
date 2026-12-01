@@ -59,6 +59,7 @@ const (
 	reasonNodesSkipped    = "LoadBalancerNodesSkipped"
 	reasonIPFamilyIgnored = "LoadBalancerIPFamilyIgnored"
 	reasonInvalidEnabled  = "LoadBalancerInvalidEnabled"
+	reasonForeignIP       = "LoadBalancerForeignIP"
 )
 
 // API is the subset of the platform client the provider needs.
@@ -93,9 +94,51 @@ func newLoadBalancers(api API, defaultNetworkClusterID string) *loadBalancers {
 // warn records a Warning event on the Service, and logs it.
 func (l *loadBalancers) warn(service *v1.Service, reason, message string) {
 	klog.Warningf("service %s/%s: %s", service.Namespace, service.Name, message)
+	l.event(service, v1.EventTypeWarning, reason, message)
+}
+
+// event records an event on the Service, if a recorder is available.
+func (l *loadBalancers) event(service *v1.Service, eventType, reason, message string) {
 	if l.recorder != nil {
-		l.recorder.Event(service, v1.EventTypeWarning, reason, message)
+		l.recorder.Event(service, eventType, reason, message)
 	}
+}
+
+// warnForeignIP reports a Service whose published address belongs to another load balancer
+// controller. Two controllers can serve the same Service: this one writes its address to
+// status.loadBalancer.ingress and the other overwrites it, so the Service advertises an address
+// this controller does not hold and traffic sent there never arrives. The platform load balancer
+// stays healthy throughout, so nothing else reveals the mismatch.
+//
+// balancers is every load balancer of this Service, including ones still being deleted: their
+// address is still ours, and counting it keeps a replaced load balancer from looking foreign.
+func (l *loadBalancers) warnForeignIP(service *v1.Service, balancers []brapi.LoadBalancer) {
+	ours := firstFrontendIP(balancers)
+	if ours == "" {
+		// Nothing of ours is published yet, so there is nothing to disagree with.
+		return
+	}
+	owned := make(map[string]bool, len(balancers))
+	for _, balancer := range balancers {
+		if ip := balancer.IP(); ip != "" {
+			owned[ip] = true
+		}
+	}
+	var foreign []string
+	for _, ingress := range service.Status.LoadBalancer.Ingress {
+		if ingress.IP != "" && !owned[ingress.IP] {
+			foreign = append(foreign, ingress.IP)
+		}
+	}
+	if len(foreign) == 0 {
+		return
+	}
+	l.warn(service, reasonForeignIP, fmt.Sprintf(
+		"another load balancer controller is publishing EXTERNAL-IP %s for this Service, but its "+
+			"BoostRun load balancer is %s, so traffic sent to the published address does not reach it; "+
+			"stop the other controller from claiming this Service, or set the %s annotation to \"false\" "+
+			"to delete the BoostRun load balancer and leave the Service to the other controller",
+		strings.Join(foreign, ", "), ours, AnnotationEnabled))
 }
 
 var _ cloudprovider.LoadBalancer = (*loadBalancers)(nil)
@@ -185,6 +228,7 @@ func (l *loadBalancers) EnsureLoadBalancer(ctx context.Context, clusterName stri
 		return nil, wrapAPIError("listing load balancers", err)
 	}
 	live, deleting := splitDeleting(existing)
+	l.warnForeignIP(service, existing)
 	if err := checkIPFamily(want, live); err != nil {
 		return nil, err
 	}
@@ -302,16 +346,18 @@ func (l *loadBalancers) UpdateLoadBalancer(ctx context.Context, clusterName stri
 	if err != nil {
 		return l.failClosed(ctx, service, err)
 	}
-	existing, err := l.api.ListLoadBalancers(ctx, want.prefix, false)
+	existing, err := l.api.ListLoadBalancers(ctx, want.prefix, true)
 	if err != nil {
 		return wrapAPIError("listing load balancers", err)
 	}
-	if err := checkIPFamily(want, existing); err != nil {
+	l.warnForeignIP(service, existing)
+	live, _ := splitDeleting(existing)
+	if err := checkIPFamily(want, live); err != nil {
 		return err
 	}
 	byName := map[string]*brapi.LoadBalancer{}
-	for i := range existing {
-		byName[existing[i].Name] = &existing[i]
+	for i := range live {
+		byName[live[i].Name] = &live[i]
 	}
 	for _, p := range want.ports {
 		balancer := byName[want.prefix+p.suffix()]

@@ -15,8 +15,9 @@ without kubelet changes.
   If they differ, set the kubelet's `--node-ip`.
 - Load balancers are enabled for your organization, and you have an API key with the
   `load-balancer` role, created by an organization admin.
-- No other controller serves LoadBalancer Services. Remove MetalLB or kube-vip's cloud provider,
-  and start k3s with `--disable servicelb`.
+- No other controller serves the same LoadBalancer Services. If another one is installed (Cilium's
+  LB IPAM, MetalLB), give each Service a `loadBalancerClass` so exactly one controller claims it.
+  See [Running alongside another controller](#running-alongside-another-controller).
 
 ## Install
 
@@ -97,7 +98,40 @@ These are rejected with an event on the Service:
 - `allocateLoadBalancerNodePorts: false` without explicit node ports. Each port needs a NodePort.
 
 Dual-stack Services get an address for their first IP family only. Services with a
-`loadBalancerClass` are ignored.
+`loadBalancerClass` other than `boostrun.com/ccm` are ignored.
+
+### Running alongside another controller
+
+Two load balancer controllers can run in one cluster, but each Service must be claimed by exactly
+one of them. When two claim the same Service they both write `status.loadBalancer.ingress`, so the
+Service ends up advertising an address that one of them does not serve.
+
+Claim a Service for BoostRun with `spec.loadBalancerClass`:
+
+```yaml
+spec:
+  type: LoadBalancer
+  loadBalancerClass: boostrun.com/ccm
+```
+
+Services **without** a class are still served by this controller, so nothing changes on a cluster
+where it is the only one. On a cluster that also runs another controller, unclassed Services are
+contested: Cilium's LB IPAM and MetalLB both claim unclassed Services by default. Either give every
+Service a class, or restrict the other controller to its own.
+
+| `loadBalancerClass` | Served by |
+|---|---|
+| unset | this controller, and any other controller that claims unclassed Services |
+| `boostrun.com/ccm` | this controller only |
+| anything else | the controller that owns that class |
+
+The field is immutable once set, and Kubernetes clears it when the Service stops being of
+`type: LoadBalancer`, so decide before creating the Service.
+
+If another controller publishes an address for a Service this controller serves, it reports a
+`LoadBalancerForeignIP` warning event naming both addresses. Restrict the other controller, or set
+`loadbalancer.boostrun.com/enabled: "false"` on the Service to delete its BoostRun load balancer
+and leave the Service to the other controller.
 
 ## Troubleshooting
 
@@ -113,15 +147,27 @@ kubectl -n kube-system logs -l app.kubernetes.io/name=boostrun-cloud-controller-
 | `You have reached the limit` | Your organization has no load balancers left. Each Service port uses one. |
 | `requested address ... is not available` | The `spec.loadBalancerIP` address is taken or isn't yours. |
 | `platform API returned 401` or `403` | The API key is wrong, revoked, or lacks the `load-balancer` role. |
+| `another load balancer controller is publishing EXTERNAL-IP` | Two controllers serve this Service. Stop the other one claiming it, or set `enabled: "false"` to delete the BoostRun load balancer. |
+| Service stuck in `Terminating` | It holds a finalizer that needs the controller. See Upgrade and uninstall. |
 
-If nothing happens at all, another controller probably owns the Service.
+If nothing happens at all, the Service has a `loadBalancerClass` this controller does not serve, or
+the controller is not running: check its logs.
 
 ## Upgrade and uninstall
 
 Upgrade with `helm upgrade` or by applying the new `install.yaml`. Existing load balancers are kept.
+Upgrade the chart and the image together: the chart passes
+`--controllers=service-lb-controller,boostrun-class-service-controller`, and an image built before
+the class controller existed does not know the second name, so it refuses to start.
 
 Delete your LoadBalancer Services before uninstalling. Otherwise their load balancers keep running,
 and keep being billed, until you delete them in the platform.
+
+A Service with a `loadBalancerClass` of `boostrun.com/ccm` holds the
+`boostrun.com/load-balancer-cleanup` finalizer. If the controller is not running when such a Service
+is deleted, it stays `Terminating`. Remove the finalizer with
+`kubectl patch service <name> --type=merge -p '{"metadata":{"finalizers":null}}'`, then delete its
+load balancers in the platform, because nothing else will.
 
 ## Security and license
 

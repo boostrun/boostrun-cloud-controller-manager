@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	v1 "k8s.io/api/core/v1"
+	coreinformers "k8s.io/client-go/informers/core/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	typedv1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/tools/record"
@@ -146,6 +148,12 @@ func (c *Cloud) Initialize(builder cloudprovider.ControllerClientBuilder, stop <
 }
 
 func (c *Cloud) LoadBalancer() (cloudprovider.LoadBalancer, bool) { return c.lb, true }
+
+// NewClassController builds the controller that serves Services opting in with
+// spec.loadBalancerClass. The controller manager starts it, so it runs only on the leader.
+func (c *Cloud) NewClassController(kubeClient kubernetes.Interface, services coreinformers.ServiceInformer, nodes coreinformers.NodeInformer, clusterName string) (*ClassController, error) {
+	return newClassController(c.lb, kubeClient, services, nodes, clusterName)
+}
 
 func (c *Cloud) Instances() (cloudprovider.Instances, bool) { return nil, false }
 

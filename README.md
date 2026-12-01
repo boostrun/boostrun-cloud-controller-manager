@@ -89,7 +89,12 @@ The network cluster and IP family can't change after creation. Recreate the Serv
 
 These are rejected with an event on the Service:
 
-- `externalTrafficPolicy: Local`. Use `Cluster`.
+- `externalTrafficPolicy: Local`. The load balancer sits outside the cluster and health checks the
+  backend nodes, so it cannot keep traffic on the node that holds the endpoint, and there is no
+  client IP to preserve. Use `Cluster`. If you need local-only endpoints or client IP preservation,
+  serve that Service with Cilium instead (a `CiliumLoadBalancerIPPool` with
+  `loadBalancerClass: io.cilium/l2-announcer`), which keeps traffic on the node. This controller is
+  for load balancers that are reachable from outside the network.
 - `loadBalancerSourceRanges`. The load balancer can't enforce it, so restrict access in the
   cluster instead (for example with a NetworkPolicy). Adding it to a Service that is already
   serving **disables its load balancers**, though `EXTERNAL-IP` still shows the address; removing

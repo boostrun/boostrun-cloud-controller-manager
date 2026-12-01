@@ -215,15 +215,20 @@ func (c *ClassController) syncService(ctx context.Context, key string) error {
 		// Opted out with the annotation. For an unclassed Service another controller picks it up;
 		// for a classed one nothing does, because no other controller serves this class, so say so
 		// rather than leaving the Service pending with no explanation.
-		pending, err := c.lb.LoadBalancersPending(ctx, service)
-		if err != nil {
-			return err
-		}
-		if hasClassFinalizer(service) && pending {
-			c.lb.event(service, v1.EventTypeNormal, reasonOptedOut, fmt.Sprintf(
-				"%s is \"false\", so the BoostRun load balancer is being deleted; no controller serves "+
-					"loadBalancerClass %s, so this Service has no external address until the annotation is "+
-					"removed or the class is changed", AnnotationEnabled, LoadBalancerClass))
+		// Only while there is a finalizer to drop: an opted-out Service that is already released
+		// stays classed, so it is re-synced on every node change, and each of those syncs would
+		// otherwise cost a platform call that can only ever answer "nothing pending".
+		if hasClassFinalizer(service) {
+			pending, err := c.lb.LoadBalancersPending(ctx, service)
+			if err != nil {
+				return err
+			}
+			if pending {
+				c.lb.event(service, v1.EventTypeNormal, reasonOptedOut, fmt.Sprintf(
+					"%s is \"false\", so the BoostRun load balancer is being deleted; no controller serves "+
+						"loadBalancerClass %s, so this Service has no external address until the annotation is "+
+						"removed or the class is changed", AnnotationEnabled, LoadBalancerClass))
+			}
 		}
 		return c.release(ctx, service)
 	}

@@ -213,9 +213,11 @@ func (l *loadBalancers) GetLoadBalancer(ctx context.Context, _ string, service *
 // balancers it still has are ones to delete rather than ones to serve. A live Service that is
 // being re-enabled is not going away: it wants fresh load balancers, not the deleting ones.
 func (l *loadBalancers) goingAway(service *v1.Service) bool {
-	return service.DeletionTimestamp != nil ||
-		service.Spec.Type != v1.ServiceTypeLoadBalancer ||
-		!l.managed(service)
+	// Upstream calls GetLoadBalancer only from its delete branch, which it enters when the Service
+	// is being deleted or no longer wants a load balancer, so these two cover every state that
+	// reaches here. Being opted out is not one of them: upstream still thinks an opted-out Service
+	// wants a load balancer, so it takes the ensure path instead.
+	return service.DeletionTimestamp != nil || service.Spec.Type != v1.ServiceTypeLoadBalancer
 }
 
 // managed reports whether this controller serves the Service. Services are managed unless the
@@ -239,13 +241,18 @@ func (l *loadBalancers) managed(service *v1.Service) bool {
 
 func (l *loadBalancers) EnsureLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) (*v1.LoadBalancerStatus, error) {
 	if !l.managed(service) {
-		// Opted out: remove what this controller created. The empty status clears the Service's
+		// Opted out: remove what this controller created, and stop there. Nothing on this path
+		// holds a finalizer — upstream only takes its delete path for a Service that is going
+		// away — so waiting for the platform to release the load balancers would report a working
+		// opt-out as SyncLoadBalancerFailed on every retry. The empty status clears the Service's
 		// EXTERNAL-IP, which would otherwise keep showing an address that was released.
-		if err := l.EnsureLoadBalancerDeleted(ctx, clusterName, service); err != nil {
+		if err := l.deleteLoadBalancers(ctx, service); err != nil {
 			return nil, err
 		}
 		return &v1.LoadBalancerStatus{}, nil
 	}
+	// Serving the Service again, so any wait left over from an opt-out is not this delete's.
+	l.deletes.done(service.UID)
 	want, err := l.parse(service, clusterName)
 	if err != nil {
 		return nil, l.failClosed(ctx, service, err)
@@ -402,25 +409,8 @@ func (l *loadBalancers) UpdateLoadBalancer(ctx context.Context, clusterName stri
 }
 
 func (l *loadBalancers) EnsureLoadBalancerDeleted(ctx context.Context, _ string, service *v1.Service) error {
-	// includeDeleting, so a repeat call sees the ones already on their way out and does not ask
-	// the platform to delete them twice.
-	existing, err := l.api.ListLoadBalancers(ctx, loadBalancerNamePrefix(service), true)
-	if err != nil {
-		return wrapAPIError("listing load balancers", err)
-	}
-	deleted := false
-	for _, balancer := range existing {
-		if balancer.Status == brapi.StatusDeleting {
-			continue
-		}
-		if err := l.api.DeleteLoadBalancer(ctx, balancer.ID); err != nil && !brapi.IsNotFound(err) {
-			return wrapAPIError("deleting load balancer "+balancer.Name, err)
-		}
-		deleted = true
-		klog.V(2).Infof("service %s/%s: deleted load balancer %s", service.Namespace, service.Name, balancer.Name)
-	}
-	if deleted {
-		l.event(service, v1.EventTypeNormal, "DeletingLoadBalancer", "Deleting load balancer")
+	if err := l.deleteLoadBalancers(ctx, service); err != nil {
+		return err
 	}
 	// The platform deletes asynchronously: it keeps the load balancer listed as deleting until the
 	// fabric has released it. Returning here would let the caller drop its finalizer and lose the
@@ -433,7 +423,7 @@ func (l *loadBalancers) EnsureLoadBalancerDeleted(ctx context.Context, _ string,
 		l.deletes.done(service.UID)
 		return nil
 	}
-	delay, waiting := l.deletes.wait(service.UID)
+	delay, waiting := l.deletes.wait(l.now(), service.UID)
 	if waiting > deleteStallAfter {
 		// Routine progress stops being routine: say so as a warning, so alerting keyed on warnings
 		// sees a delete that is not completing instead of a Service that is quietly stuck.
@@ -451,6 +441,32 @@ func (l *loadBalancers) EnsureLoadBalancerDeleted(ctx context.Context, _ string,
 	return api.NewRetryError("waiting for the platform to finish deleting the load balancer", delay)
 }
 
+// deleteLoadBalancers asks the platform to delete every load balancer of the Service that is not
+// already on its way out, and returns without waiting for it to finish. The wait belongs to the
+// callers that hold a finalizer; one that does not would only turn a working delete into a retry it
+// cannot act on.
+func (l *loadBalancers) deleteLoadBalancers(ctx context.Context, service *v1.Service) error {
+	// includeDeleting, so a repeat call sees the ones already on their way out and does not ask
+	// the platform to delete them twice.
+	existing, err := l.api.ListLoadBalancers(ctx, loadBalancerNamePrefix(service), true)
+	if err != nil {
+		return wrapAPIError("listing load balancers", err)
+	}
+	for _, balancer := range existing {
+		if balancer.Status == brapi.StatusDeleting {
+			continue
+		}
+		if err := l.api.DeleteLoadBalancer(ctx, balancer.ID); err != nil && !brapi.IsNotFound(err) {
+			return wrapAPIError("deleting load balancer "+balancer.Name, err)
+		}
+		klog.V(2).Infof("service %s/%s: deleted load balancer %s", service.Namespace, service.Name, balancer.Name)
+		// Named, because the upstream controller records its own generic "Deleting load balancer"
+		// immediately before calling us, and two identical events read as one with count 2.
+		l.event(service, v1.EventTypeNormal, "DeletingLoadBalancer", "Deleting load balancer "+balancer.Name)
+	}
+	return nil
+}
+
 // deleteStallAfter is how long a delete may look like routine progress before it is reported as a
 // warning. The platform releases a load balancer in about ten seconds, so a minute is well past
 // anything normal.
@@ -466,28 +482,36 @@ type deleteWaits struct {
 
 type deleteWait struct {
 	first time.Time
+	last  time.Time
 	count int
 }
 
+// deleteWaitStaleAfter is how long an entry may go untouched before it is treated as left over from
+// an earlier delete rather than part of this one. A Service can leave the delete path and come back
+// — opt out, then opt back in — and carrying the old clock over would report the next, healthy
+// delete as stalled on its very first attempt.
+const deleteWaitStaleAfter = 5 * time.Minute
+
 // wait records one more wait for the Service and returns the delay before the next attempt and how
 // long it has been waiting.
-func (w *deleteWaits) wait(uid types.UID) (time.Duration, time.Duration) {
+func (w *deleteWaits) wait(now time.Time, uid types.UID) (time.Duration, time.Duration) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.seen == nil {
 		w.seen = make(map[types.UID]*deleteWait)
 	}
 	entry, ok := w.seen[uid]
-	if !ok {
-		entry = &deleteWait{first: time.Now()}
+	if !ok || now.Sub(entry.last) > deleteWaitStaleAfter {
+		entry = &deleteWait{first: now}
 		w.seen[uid] = entry
 	}
+	entry.last = now
 	entry.count++
 	delay := deleteRetryDelays[len(deleteRetryDelays)-1]
 	if entry.count <= len(deleteRetryDelays) {
 		delay = deleteRetryDelays[entry.count-1]
 	}
-	return delay, time.Since(entry.first)
+	return delay, now.Sub(entry.first)
 }
 
 // done forgets a Service whose load balancers are gone.

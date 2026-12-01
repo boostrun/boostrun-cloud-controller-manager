@@ -899,12 +899,28 @@ func TestDisabledServiceIsSkipped(t *testing.T) {
 	}
 }
 
+func TestAWaitLeftOverFromAnEarlierDeleteIsNotCarriedIntoTheNext(t *testing.T) {
+	// The clock is per Service and in memory, so an entry can outlive the delete it belongs to. If
+	// it did, the next delete would look stalled on its very first attempt, quoting a duration
+	// measured in hours — which is exactly the signal this is supposed to reserve for real stalls.
+	var w deleteWaits
+	start := time.Now()
+	if delay, waiting := w.wait(start, "uid"); delay != 2*time.Second || waiting != 0 {
+		t.Fatalf("first wait = %s after %s, want 2s after 0s", delay, waiting)
+	}
+	if delay, waiting := w.wait(start.Add(6*time.Hour), "uid"); delay != 2*time.Second || waiting != 0 {
+		t.Fatalf("a stale wait was carried over: delay %s, waiting %s, want 2s and 0s", delay, waiting)
+	}
+}
+
 func TestDeletingWaitsBrieflyThenBacksOffAndWarnsWhenItStalls(t *testing.T) {
 	// The platform deletes asynchronously, so the delete waits. The wait has to start short — a
 	// delete that finishes in a second should not cost the caller a full retry interval — and a
 	// delete that never finishes has to stop looking like routine progress, or nothing alerts.
 	f := newFake()
 	lb, recorder := newEventLB(f, "nc-1")
+	now := time.Now()
+	lb.now = func() time.Time { return now }
 	svc := service(tcp(80, 30080))
 	seedBalancer(t, f, svc)
 
@@ -924,20 +940,20 @@ func TestDeletingWaitsBrieflyThenBacksOffAndWarnsWhenItStalls(t *testing.T) {
 		}
 	}
 
-	// Only the first attempt had something live to delete, so only it says so.
-	if got := strings.Count(strings.Join(events(recorder), "\n"), "Deleting load balancer"); got != 1 {
+	// Only the first attempt had something live to delete, so only it says so. events() drains the
+	// recorder, so take the whole slice once and assert over it twice.
+	recorded := events(recorder)
+	if got := strings.Count(strings.Join(recorded, "\n"), "Deleting load balancer"); got != 1 {
 		t.Fatalf("\"Deleting load balancer\" events = %d, want exactly one", got)
 	}
-	for _, event := range events(recorder) {
+	for _, event := range recorded {
 		if strings.HasPrefix(event, v1.EventTypeWarning) {
 			t.Fatalf("a %s delete should not warn yet: %q", 3*time.Second, event)
 		}
 	}
 
 	// Two minutes in, the same wait is no longer routine.
-	lb.deletes.mu.Lock()
-	lb.deletes.seen[svc.UID].first = time.Now().Add(-2 * time.Minute)
-	lb.deletes.mu.Unlock()
+	now = now.Add(2 * time.Minute)
 	delay(lb.EnsureLoadBalancerDeleted(context.Background(), "c", svc))
 
 	var warned bool
@@ -975,13 +991,21 @@ func TestDisablingDeletesExistingLoadBalancersAndEnablingRecreatesThem(t *testin
 		t.Fatalf("setup: want 2 load balancers, got %v", f.names())
 	}
 	svc.Annotations = map[string]string{AnnotationEnabled: "false"}
-	// Disabling deletes, and deleting waits for the platform, so the first pass is a retry.
-	if _, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nodes); !isRetry(err) {
-		t.Fatalf("disabling = %v, want a retry while the platform finishes deleting", err)
+	// Nothing on this path holds a finalizer, so disabling issues the deletes and succeeds: a retry
+	// here would make the upstream controller record SyncLoadBalancerFailed for a working opt-out.
+	status, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nodes)
+	if err != nil || status == nil || len(status.Ingress) != 0 {
+		t.Fatalf("status = %v, err = %v, want an empty status and no error", status, err)
+	}
+	// The deletes were issued: the platform now holds them in deleting until it releases them.
+	for _, balancer := range f.balancers {
+		if balancer.Status != brapi.StatusDeleting {
+			t.Fatalf("disabling must issue the delete of %s, status = %s", balancer.Name, balancer.Status)
+		}
 	}
 	f.finishDeletes()
-	if status, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nodes); err != nil || status == nil || len(status.Ingress) != 0 {
-		t.Fatalf("status = %v, err = %v, want an empty status", status, err)
+	if _, err := l.EnsureLoadBalancer(context.Background(), "c", svc, nodes); err != nil {
+		t.Fatalf("a completed opt-out must stay successful, err = %v", err)
 	}
 	if live, _ := f.ListLoadBalancers(context.Background(), loadBalancerNamePrefix(svc), false); len(live) != 0 {
 		t.Fatalf("disabling must delete the load balancers, left: %v", f.names())

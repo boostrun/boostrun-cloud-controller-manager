@@ -1,4 +1,4 @@
-// Command br-cloud-controller-manager is a cloud-controller-manager that provides Services of
+// Command boostrun-cloud-controller-manager is a cloud-controller-manager that provides Services of
 // type LoadBalancer through the BoostRun platform load balancer API.
 //
 // It runs two controllers: service-lb-controller, the upstream one, which serves Services whose

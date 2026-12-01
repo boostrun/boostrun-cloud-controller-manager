@@ -42,16 +42,20 @@ func main() {
 	os.Exit(cli.Run(command))
 }
 
-// controllerInitializers adds the class controller to the ones the controller manager knows, so
-// it is selected with --controllers and, like them, runs only on the leader.
+// controllerInitializers adds the class controller and the reporter to the ones the controller
+// manager knows, so they are selected with --controllers and, like them, run only on the leader.
 func controllerInitializers() map[string]app.ControllerInitFuncConstructor {
-	initializers := make(map[string]app.ControllerInitFuncConstructor, len(app.DefaultInitFuncConstructors)+1)
+	initializers := make(map[string]app.ControllerInitFuncConstructor, len(app.DefaultInitFuncConstructors)+2)
 	for name, initializer := range app.DefaultInitFuncConstructors {
 		initializers[name] = initializer
 	}
 	initializers[provider.ClassControllerName] = app.ControllerInitFuncConstructor{
 		InitContext: app.ControllerInitContext{ClientName: provider.ClassControllerName},
 		Constructor: startClassController,
+	}
+	initializers[provider.ReporterControllerName] = app.ControllerInitFuncConstructor{
+		InitContext: app.ControllerInitContext{ClientName: provider.ReporterControllerName},
+		Constructor: startReporter,
 	}
 	return initializers
 }
@@ -74,6 +78,24 @@ func startClassController(initContext app.ControllerInitContext, completedConfig
 		}
 		go classController.Run(ctx, int(completedConfig.ComponentConfig.ServiceController.ConcurrentServiceSyncs))
 		return classController, true, nil
+	}
+}
+
+// startReporter starts the controller that reports a Service whose published address belongs to
+// another load balancer controller. It writes nothing but events.
+func startReporter(initContext app.ControllerInitContext, completedConfig *config.CompletedConfig, cloud cloudprovider.Interface) app.InitFunc {
+	return func(ctx context.Context, controllerContext controllermanagerapp.ControllerContext) (controller.Interface, bool, error) {
+		bccm, ok := cloud.(*provider.Cloud)
+		if !ok {
+			return nil, false, fmt.Errorf("the reporter needs the %s cloud provider, got %T",
+				provider.ProviderName, cloud)
+		}
+		reporter, err := bccm.NewReporter(completedConfig.SharedInformers.Core().V1().Services())
+		if err != nil {
+			return nil, false, err
+		}
+		go reporter.Run(ctx, int(completedConfig.ComponentConfig.ServiceController.ConcurrentServiceSyncs))
+		return reporter, true, nil
 	}
 }
 

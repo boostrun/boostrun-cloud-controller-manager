@@ -12,6 +12,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/workqueue"
 	servicehelper "k8s.io/cloud-provider/service/helpers"
 
 	"github.com/boostrun/boostrun-cloud-controller-manager/internal/brapi"
@@ -149,9 +151,7 @@ func TestClassControllerReleasesOnDeletion(t *testing.T) {
 	seedBalancer(t, f, svc)
 	controller, client := newTestClassController(t, f, svc)
 
-	if err := controller.syncService(context.Background(), "prod/web"); err != nil {
-		t.Fatal(err)
-	}
+	releaseService(t, controller, f, "prod/web")
 	if got := f.names(); len(got) != 0 {
 		t.Fatalf("load balancers left: %v", got)
 	}
@@ -160,9 +160,9 @@ func TestClassControllerReleasesOnDeletion(t *testing.T) {
 	}
 }
 
-func TestClassControllerHandsAnUnclassedServiceBackToTheUpstreamController(t *testing.T) {
-	// Removing the class gives the Service back to the upstream controller, which finds the
-	// load balancers by name and adopts them, so deleting them here would only cause an outage.
+func TestClassControllerLeavesAServiceTheUpstreamControllerOwnsAlone(t *testing.T) {
+	// A Service carrying the upstream finalizer belongs to the upstream controller. This one must
+	// not touch it, whatever else it finds.
 	svc := service(tcp(80, 30080))
 	svc.Finalizers = []string{servicehelper.LoadBalancerCleanupFinalizer}
 	f := newFake()
@@ -173,10 +173,80 @@ func TestClassControllerHandsAnUnclassedServiceBackToTheUpstreamController(t *te
 		t.Fatal(err)
 	}
 	if got := f.names(); len(got) != 1 {
+		t.Fatalf("load balancers = %v, want them kept", got)
+	}
+	if got := liveService(t, client).Finalizers; len(got) != 1 || got[0] != servicehelper.LoadBalancerCleanupFinalizer {
+		t.Fatalf("finalizers = %v", got)
+	}
+}
+
+func TestClassControllerHandsALiveUnclassedServiceToTheUpstreamController(t *testing.T) {
+	// The class was removed while this controller was not running, so the Service is live,
+	// unclassed, and still carries this controller's finalizer. The upstream controller finds the
+	// load balancers by name and adopts them, so deleting them here would take the Service down
+	// and nothing would put them back: the upstream controller does not watch status.
+	svc := service(tcp(80, 30080))
+	svc.Finalizers = []string{classFinalizer}
+	f := newFake()
+	seedBalancer(t, f, svc)
+	controller, client := newTestClassController(t, f, svc)
+
+	if err := controller.syncService(context.Background(), "prod/web"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.names(); len(got) != 1 {
 		t.Fatalf("load balancers = %v, want them kept for the upstream controller", got)
 	}
-	if got := liveService(t, client).Finalizers; len(got) != 1 {
+	if got := liveService(t, client).Finalizers; len(got) != 0 {
+		t.Fatalf("finalizers = %v, want this controller's finalizer handed over", got)
+	}
+}
+
+func TestReleaseHoldsTheFinalizerUntilThePlatformFinishesDeleting(t *testing.T) {
+	// The platform deletes asynchronously and keeps the load balancer listed as deleting until the
+	// fabric has released it. Dropping the finalizer on the accepted delete would leave a load
+	// balancer billing with no Service left to retry it.
+	svc := classedService(LoadBalancerClass, tcp(80, 30080))
+	svc.Finalizers = []string{classFinalizer}
+	now := metav1.Now()
+	svc.DeletionTimestamp = &now
+	f := newFake()
+	seedBalancer(t, f, svc)
+	controller, client := newTestClassController(t, f, svc)
+
+	if err := controller.syncService(context.Background(), "prod/web"); !isRetry(err) {
+		t.Fatalf("sync = %v, want a retry while the platform finishes deleting", err)
+	}
+	if got := liveService(t, client).Finalizers; len(got) != 1 || got[0] != classFinalizer {
+		t.Fatalf("finalizers = %v, want the finalizer held until the delete completes", got)
+	}
+
+	f.finishDeletes()
+	if err := controller.syncService(context.Background(), "prod/web"); err != nil {
+		t.Fatal(err)
+	}
+	if got := liveService(t, client).Finalizers; len(got) != 0 {
 		t.Fatalf("finalizers = %v", got)
+	}
+}
+
+func TestReleaseKeepsTheFinalizerWhenTheDeleteFails(t *testing.T) {
+	// The finalizer is the only thing that makes the delete retry. Removing it on a failure would
+	// strand a load balancer that keeps billing.
+	svc := classedService(LoadBalancerClass, tcp(80, 30080))
+	svc.Finalizers = []string{classFinalizer}
+	now := metav1.Now()
+	svc.DeletionTimestamp = &now
+	f := newFake()
+	seedBalancer(t, f, svc)
+	f.deleteErr = &brapi.Error{StatusCode: 500}
+	controller, client := newTestClassController(t, f, svc)
+
+	if err := controller.syncService(context.Background(), "prod/web"); err == nil || isRetry(err) {
+		t.Fatalf("sync = %v, want a failure", err)
+	}
+	if got := liveService(t, client).Finalizers; len(got) != 1 || got[0] != classFinalizer {
+		t.Fatalf("finalizers = %v, want the finalizer kept so the delete is retried", got)
 	}
 }
 
@@ -193,9 +263,7 @@ func TestClassControllerDropsTheFinalizerWhenOptedOut(t *testing.T) {
 	seedBalancer(t, f, svc)
 	controller, client := newTestClassController(t, f, svc)
 
-	if err := controller.syncService(context.Background(), "prod/web"); err != nil {
-		t.Fatal(err)
-	}
+	releaseService(t, controller, f, "prod/web")
 	if got := f.names(); len(got) != 0 {
 		t.Fatalf("load balancers left: %v", got)
 	}
@@ -211,15 +279,14 @@ func TestClassControllerReleasesWhenTheClassIsGone(t *testing.T) {
 	// Changing the type away from LoadBalancer makes the API server clear loadBalancerClass. The
 	// upstream controller only looks for its own finalizer, so this controller has to release.
 	svc := service(tcp(80, 30080))
+	svc.Spec.Type = v1.ServiceTypeClusterIP
 	svc.Finalizers = []string{classFinalizer}
 	svc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: "203.0.113.10"}}
 	f := newFake()
 	seedBalancer(t, f, svc)
 	controller, client := newTestClassController(t, f, svc)
 
-	if err := controller.syncService(context.Background(), "prod/web"); err != nil {
-		t.Fatal(err)
-	}
+	releaseService(t, controller, f, "prod/web")
 	if got := f.names(); len(got) != 0 {
 		t.Fatalf("load balancers left: %v", got)
 	}
@@ -339,6 +406,112 @@ func TestStatusOnlyUpdatesDoNotRequeue(t *testing.T) {
 	}
 }
 
+func TestAddingTheFinalizerTwiceLeavesOne(t *testing.T) {
+	// Syncing again before the informer cache has caught up is the path that could add the
+	// finalizer twice. metadata.finalizers is merged on patch, so the second add is harmless, but
+	// it has to stay harmless: a duplicate would make the Service look like it holds two.
+	f := newFake()
+	controller, client := newTestClassController(t, f, classedService(LoadBalancerClass, tcp(80, 30080)))
+	drainQueue(controller)
+
+	if err := controller.syncService(context.Background(), "prod/web"); !isRetry(err) {
+		t.Fatalf("first sync = %v", err)
+	}
+	if err := controller.syncService(context.Background(), "prod/web"); !isRetry(err) {
+		t.Fatalf("second sync = %v", err)
+	}
+	if got := liveService(t, client).Finalizers; len(got) != 1 || got[0] != classFinalizer {
+		t.Fatalf("finalizers = %v, want exactly one", got)
+	}
+}
+
+func TestReporterReportsAForeignAddress(t *testing.T) {
+	// The point of the reporter: the controller that owns an unclassed Service is the upstream one,
+	// which never looks at status, so nothing else would notice another controller publishing its
+	// own address over ours.
+	f := newFake()
+	svc := service(tcp(80, 30080))
+	seedBalancer(t, f, svc)
+	svc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: "192.0.2.10"}}
+	reporter, recorder := newTestReporter(t, f, svc)
+
+	if err := reporter.checkService(context.Background(), "prod/web"); err != nil {
+		t.Fatal(err)
+	}
+	got := events(recorder)
+	if len(got) != 1 {
+		t.Fatalf("events = %v, want one warning", got)
+	}
+	for _, want := range []string{reasonForeignIP, "192.0.2.10", "203.0.113.10", AnnotationEnabled} {
+		if !strings.Contains(got[0], want) {
+			t.Fatalf("event %q does not mention %q", got[0], want)
+		}
+	}
+}
+
+func TestReporterIsSilentWhenTheAddressIsOurs(t *testing.T) {
+	f := newFake()
+	svc := service(tcp(80, 30080))
+	seedBalancer(t, f, svc)
+	svc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: "203.0.113.10"}}
+	reporter, recorder := newTestReporter(t, f, svc)
+
+	if err := reporter.checkService(context.Background(), "prod/web"); err != nil {
+		t.Fatal(err)
+	}
+	if got := events(recorder); len(got) != 0 {
+		t.Fatalf("events = %v, want none", got)
+	}
+}
+
+func TestReporterIsSilentForAServiceWeDoNotServe(t *testing.T) {
+	// A Service with no BoostRun load balancer has nothing to disagree with: another controller
+	// serving it alone is not a fight.
+	f := newFake()
+	svc := service(tcp(80, 30080))
+	svc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: "192.0.2.10"}}
+	reporter, recorder := newTestReporter(t, f, svc)
+
+	if err := reporter.checkService(context.Background(), "prod/web"); err != nil {
+		t.Fatal(err)
+	}
+	if got := events(recorder); len(got) != 0 {
+		t.Fatalf("events = %v, want none", got)
+	}
+}
+
+func TestReporterWatchesStatusAndNothingElse(t *testing.T) {
+	before := service(tcp(80, 30080))
+	reporter, _ := newTestReporter(t, newFake(), before)
+	drainQueueOf(reporter.queue)
+
+	specced := before.DeepCopy()
+	specced.Spec.Ports[0].Port = 8080
+	reporter.onServiceUpdate(before, specced)
+	if got := reporter.queue.Len(); got != 0 {
+		t.Fatalf("a spec change queued %d Service(s); the owning controller handles those", got)
+	}
+
+	addressed := before.DeepCopy()
+	addressed.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: "192.0.2.10"}}
+	reporter.onServiceUpdate(before, addressed)
+	if got := reporter.queue.Len(); got != 1 {
+		t.Fatalf("a status change queued %d Service(s), want 1", got)
+	}
+}
+
+func TestReporterIgnoresServicesWithoutAnExternalAddress(t *testing.T) {
+	clusterIP := service(tcp(80, 30080))
+	clusterIP.Spec.Type = v1.ServiceTypeClusterIP
+	reporter, _ := newTestReporter(t, newFake(), clusterIP)
+	drainQueueOf(reporter.queue)
+
+	reporter.enqueue(clusterIP)
+	if got := reporter.queue.Len(); got != 0 {
+		t.Fatalf("a ClusterIP Service queued %d time(s)", got)
+	}
+}
+
 func classedService(class string, ports ...v1.ServicePort) *v1.Service {
 	svc := service(ports...)
 	svc.Spec.LoadBalancerClass = &class
@@ -370,6 +543,45 @@ func newTestClassControllerWith(t *testing.T, lb *loadBalancers, objects ...runt
 	factory.Start(stop)
 	factory.WaitForCacheSync(stop)
 	return controller, client
+}
+
+// releaseService drives a release to completion. The first sync asks the platform to delete and
+// must keep the finalizer; the second runs after the platform has finished and must drop it.
+func releaseService(t *testing.T, controller *ClassController, f *fakeAPI, key string) {
+	t.Helper()
+	if err := controller.syncService(context.Background(), key); !isRetry(err) {
+		t.Fatalf("release = %v, want a retry while the platform finishes deleting", err)
+	}
+	f.finishDeletes()
+	if err := controller.syncService(context.Background(), key); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newTestReporter(t *testing.T, f *fakeAPI, objects ...runtime.Object) (*Reporter, *record.FakeRecorder) {
+	t.Helper()
+	lb, recorder := newEventLB(f, "nc-1")
+	client := fake.NewClientset(objects...)
+	factory := informers.NewSharedInformerFactory(client, 0)
+	reporter, err := newReporter(lb, factory.Core().V1().Services())
+	if err != nil {
+		t.Fatalf("building the reporter: %v", err)
+	}
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	factory.Start(stop)
+	factory.WaitForCacheSync(stop)
+	return reporter, recorder
+}
+
+func drainQueueOf(queue workqueue.TypedRateLimitingInterface[string]) {
+	for queue.Len() > 0 {
+		key, shutdown := queue.Get()
+		if shutdown {
+			return
+		}
+		queue.Done(key)
+	}
 }
 
 func seedBalancer(t *testing.T, f *fakeAPI, svc *v1.Service) {

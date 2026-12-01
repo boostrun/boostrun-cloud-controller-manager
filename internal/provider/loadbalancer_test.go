@@ -32,6 +32,7 @@ type fakeAPI struct {
 	clusters     []brapi.NetworkCluster
 	clusterCalls int
 	updateErr    error // returned by every UpdateLoadBalancer when set
+	deleteErr    error // returned by every DeleteLoadBalancer when set
 }
 
 func newFake() *fakeAPI {
@@ -100,6 +101,9 @@ func (f *fakeAPI) UpdateLoadBalancer(_ context.Context, id string, r brapi.Updat
 }
 
 func (f *fakeAPI) DeleteLoadBalancer(_ context.Context, id string) error {
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
 	if b, ok := f.balancers[id]; ok {
 		b.Status = brapi.StatusDeleting
 	}
@@ -173,6 +177,16 @@ func (f *fakeAPI) activate() {
 				}
 				b.FrontendIP = &ip
 			}
+		}
+	}
+}
+
+// finishDeletes drops the load balancers the platform has finished deleting, which is what a real
+// platform does a few seconds after it accepts the delete.
+func (f *fakeAPI) finishDeletes() {
+	for id, b := range f.balancers {
+		if b.Status == brapi.StatusDeleting {
+			delete(f.balancers, id)
 		}
 	}
 }

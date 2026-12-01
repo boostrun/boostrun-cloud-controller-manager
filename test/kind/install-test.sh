@@ -2,8 +2,8 @@
 # Installs the Helm chart on the current kind cluster against test/fakeplatform and checks the
 # controller end to end: RBAC, probes and leader election work, a LoadBalancer Service gets an
 # address with the eligible nodes as backends, a node that is not a rental is skipped with a
-# warning event, an unsupported Service is rejected with an event, and deleting the Service
-# removes its load balancers.
+# warning event, an unsupported Service is rejected with an event, another controller publishing
+# its own address is reported, and deleting the Service removes its load balancers.
 #
 # Usage: test/kind/install-test.sh IMAGE   (an image already loaded into the kind cluster)
 set -euo pipefail
@@ -97,6 +97,20 @@ skipped_event() { kubectl get events --field-selector involvedObject.name=web -o
 	jq -e --arg ip "$SKIPPED" '[.items[] | select(.reason == "LoadBalancerNodesSkipped") | .message] | any(contains($ip))'; }
 waitfor 60 "LoadBalancerNodesSkipped event naming $SKIPPED" skipped_event
 
+# Another controller publishing its own address over ours is the failure this controller cannot see
+# for itself: the upstream controller compares spec and the node set, and never looks at status. The
+# reporter watches status, so the overwrite is reported instead of going unnoticed.
+WEB_IP=$(kubectl get svc web -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+kubectl patch svc web --subresource=status --type=merge \
+	-p '{"status":{"loadBalancer":{"ingress":[{"ip":"198.51.100.7"}]}}}' >/dev/null
+foreign_reported() { kubectl get events --field-selector involvedObject.name=web -o json |
+	jq -e --arg ip "198.51.100.7" --arg ours "$WEB_IP" \
+	'[.items[] | select(.reason == "LoadBalancerForeignIP") | .message] | any(contains($ip) and contains($ours))'; }
+waitfor 60 "LoadBalancerForeignIP event naming 198.51.100.7 and $WEB_IP" foreign_reported
+echo "ok: another controller's address is reported on the Service"
+kubectl patch svc web --subresource=status --type=merge \
+	-p "{\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"$WEB_IP\"}]}}}" >/dev/null
+
 # Source ranges can't be enforced, so adding them to a serving Service disables its load balancers
 # until they are removed.
 web_enabled() { state | jq -e --arg p "k8s-$UID_-" --argjson want "$1" \
@@ -155,9 +169,12 @@ waitfor 60 "the class controller's finalizer on Service classed" classed_owned
 echo "ok: Service classed served by the class controller"
 
 # Opting a classed Service out deletes its load balancer, clears the address it advertised, and
-# drops the finalizer, so it is handed to the other controller cleanly rather than left
-# advertising a dead address.
+# drops the finalizer. Nothing else serves this class, so the Service is left with no address until
+# the annotation is removed; the controller says so rather than leaving it pending unexplained.
 kubectl annotate svc classed loadbalancer.boostrun.com/enabled=false --overwrite >/dev/null
+opted_out_reported() { kubectl get events --field-selector involvedObject.name=classed -o json |
+	jq -e '[.items[] | select(.reason == "LoadBalancerOptedOut") | .message] | any(contains("boostrun.com/netris"))'; }
+waitfor 60 "LoadBalancerOptedOut event on Service classed" opted_out_reported
 classed_released() {
 	[ -z "$(kubectl get svc classed -o jsonpath='{.status.loadBalancer.ingress[*].ip}')" ] &&
 		[ -z "$(kubectl get svc classed -o jsonpath='{.metadata.finalizers}')" ]

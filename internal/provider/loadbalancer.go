@@ -60,6 +60,9 @@ const (
 	reasonIPFamilyIgnored = "LoadBalancerIPFamilyIgnored"
 	reasonInvalidEnabled  = "LoadBalancerInvalidEnabled"
 	reasonForeignIP       = "LoadBalancerForeignIP"
+	// reasonOptedOut says a Service was released on request, and names the consequence when
+	// nothing else will serve it.
+	reasonOptedOut = "LoadBalancerOptedOut"
 )
 
 // API is the subset of the platform client the provider needs.
@@ -382,6 +385,32 @@ func (l *loadBalancers) EnsureLoadBalancerDeleted(ctx context.Context, _ string,
 		}
 		klog.V(2).Infof("service %s/%s: deleted load balancer %s", service.Namespace, service.Name, balancer.Name)
 	}
+	return nil
+}
+
+// LoadBalancersReleased reports whether the platform has finished deleting every load balancer of
+// the Service. A delete is asynchronous: the platform keeps the load balancer listed, in the
+// deleting state, until the fabric has released it. A cleanup finalizer must not come off before
+// this returns true, or a delete that stalls afterwards leaves a load balancer billing with
+// nothing left to retry it — the Service is gone, so no event will ever enqueue it again.
+func (l *loadBalancers) LoadBalancersReleased(ctx context.Context, service *v1.Service) (bool, error) {
+	remaining, err := l.api.ListLoadBalancers(ctx, loadBalancerNamePrefix(service), true)
+	if err != nil {
+		return false, wrapAPIError("listing load balancers", err)
+	}
+	return len(remaining) == 0, nil
+}
+
+// CheckForeignIP reports a Service whose published address belongs to another load balancer
+// controller. It writes nothing, and it exists so the report happens when the other controller
+// overwrites the status — the moment the two disagree — rather than whenever this controller next
+// happens to sync the Service, which on a quiet cluster can be days.
+func (l *loadBalancers) CheckForeignIP(ctx context.Context, service *v1.Service) error {
+	balancers, err := l.api.ListLoadBalancers(ctx, loadBalancerNamePrefix(service), true)
+	if err != nil {
+		return wrapAPIError("listing load balancers", err)
+	}
+	l.warnForeignIP(service, balancers)
 	return nil
 }
 

@@ -109,7 +109,8 @@ func newClassController(lb *loadBalancers, kubeClient kubernetes.Interface, serv
 
 // onServiceUpdate queues a Service whose spec or annotations changed, or that started being
 // deleted. Status is written by this controller, so a status-only change must not requeue: that
-// would be a loop between the patch and the watch event.
+// would be a loop between the patch and the watch event. A status change that comes from another
+// controller is what the reporter watches for, which is why this controller can ignore it.
 func (c *ClassController) onServiceUpdate(oldObj, newObj interface{}) {
 	oldService, ok := oldObj.(*v1.Service)
 	if !ok {
@@ -185,7 +186,10 @@ func (c *ClassController) syncService(ctx context.Context, key string) error {
 	}
 	service, err := c.services.Lister().Services(namespace).Get(name)
 	if apierrors.IsNotFound(err) {
-		// Already gone; the finalizer made sure the load balancers were released first.
+		// Gone. Either this controller removed the finalizer and the API server finished the
+		// delete, or an operator removed it by hand (the README says how, for the case where the
+		// controller is uninstalled first). There is nothing left to reconcile either way.
+		klog.V(2).Infof("service %s: gone, nothing to reconcile", key)
 		return nil
 	}
 	if err != nil {
@@ -208,7 +212,15 @@ func (c *ClassController) syncService(ctx context.Context, key string) error {
 	case service.DeletionTimestamp != nil:
 		return c.release(ctx, service)
 	case !c.lb.managed(service):
-		// Opted out with the annotation: leave the Service to the other controller.
+		// Opted out with the annotation. For an unclassed Service another controller picks it up;
+		// for a classed one nothing does, because no other controller serves this class, so say so
+		// rather than leaving the Service pending with no explanation.
+		if hasClassFinalizer(service) {
+			c.lb.event(service, v1.EventTypeNormal, reasonOptedOut, fmt.Sprintf(
+				"%s is \"false\", so the BoostRun load balancer is being deleted; no controller serves "+
+					"loadBalancerClass %s, so this Service has no external address until the annotation is "+
+					"removed or the class is changed", AnnotationEnabled, LoadBalancerClass))
+		}
 		return c.release(ctx, service)
 	}
 
@@ -244,10 +256,32 @@ func (c *ClassController) release(ctx context.Context, service *v1.Service) erro
 	if !hasClassFinalizer(service) {
 		return nil
 	}
+	// A live, unclassed Service belongs to the upstream controller again, which finds the load
+	// balancers by name and adopts them. Deleting them here would take the Service down and the
+	// upstream controller would not put them back: it does not watch status, so nothing would
+	// re-sync it until some unrelated change. Hand the Service over instead.
+	if service.DeletionTimestamp == nil && service.Spec.Type == v1.ServiceTypeLoadBalancer &&
+		service.Spec.LoadBalancerClass == nil {
+		return c.removeFinalizer(service)
+	}
 	c.lb.event(service, v1.EventTypeNormal, "DeletingLoadBalancer", "Deleting load balancer")
 	if err := c.lb.EnsureLoadBalancerDeleted(ctx, c.clusterName, service); err != nil {
 		c.lb.event(service, v1.EventTypeWarning, "SyncLoadBalancerFailed", "Error syncing load balancer: "+err.Error())
 		return err
+	}
+	// The platform deletes asynchronously: it keeps the load balancer listed as deleting until the
+	// fabric has released it. Holding the finalizer until then means a delete that stalls leaves a
+	// Service that says so, which someone can look at, instead of a load balancer that bills with
+	// nothing left to retry it.
+	released, err := c.lb.LoadBalancersReleased(ctx, service)
+	if err != nil {
+		c.lb.event(service, v1.EventTypeWarning, "SyncLoadBalancerFailed", "Error syncing load balancer: "+err.Error())
+		return err
+	}
+	if !released {
+		c.lb.event(service, v1.EventTypeNormal, "DeletingLoadBalancer",
+			"Waiting for the platform to finish deleting the load balancer")
+		return api.NewRetryError("waiting for the platform to finish deleting the load balancer", provisioningRetry)
 	}
 	if service.DeletionTimestamp == nil {
 		// The address is gone, so stop advertising it. Nothing else would: this controller does

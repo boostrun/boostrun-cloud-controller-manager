@@ -155,6 +155,12 @@ func (c *Cloud) NewClassController(kubeClient kubernetes.Interface, services cor
 	return newClassController(c.lb, kubeClient, services, nodes, clusterName)
 }
 
+// NewReporter builds the controller that reports a Service whose published address belongs to
+// another load balancer controller. It writes nothing but events.
+func (c *Cloud) NewReporter(services coreinformers.ServiceInformer) (*Reporter, error) {
+	return newReporter(c.lb, services)
+}
+
 func (c *Cloud) Instances() (cloudprovider.Instances, bool) { return nil, false }
 
 func (c *Cloud) InstancesV2() (cloudprovider.InstancesV2, bool) { return nil, false }

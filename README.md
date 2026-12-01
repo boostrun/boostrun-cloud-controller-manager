@@ -83,6 +83,12 @@ creates new ones, which may get a different address. `spec.loadBalancerIP` keeps
 if it is still free or held by your organization. Any other value is reported as an event and the
 Service is still served.
 
+On a Service **without** a `loadBalancerClass`, opting out leaves it to whichever other controller
+claims unclassed Services. On a Service with `loadBalancerClass: boostrun.com/netris` nothing else
+claims it — no other controller serves that class — so it has no `EXTERNAL-IP` until you remove the
+annotation or change the class. The controller reports an event saying so rather than leaving it
+pending with no explanation.
+
 The network cluster and IP family can't change after creation. Recreate the Service to change them.
 
 ### Not supported
@@ -143,6 +149,13 @@ If another controller publishes an address for a Service this controller serves,
 `loadbalancer.boostrun.com/enabled: "false"` on the Service to delete its BoostRun load balancer
 and leave the Service to the other controller.
 
+The report comes from a third controller, `boostrun-foreign-ip-reporter`, which watches
+`status.loadBalancer` on every `type: LoadBalancer` Service and writes nothing but events. It has to
+be separate: the controller that owns a Service is the only one that would notice, and for an
+unclassed Service that is the upstream controller, which compares spec and the node set and never
+looks at status — so an overwrite would otherwise go unnoticed until something unrelated re-synced
+the Service, which on a quiet cluster can be days.
+
 ## Troubleshooting
 
 ```bash
@@ -161,21 +174,26 @@ kubectl -n kube-system logs -l app.kubernetes.io/name=boostrun-cloud-controller-
 | Service stuck in `Terminating` | It holds a finalizer that needs the controller. See Upgrade and uninstall. |
 
 If nothing happens at all, the Service has a `loadBalancerClass` this controller does not serve, or
-the controller is not running: check its logs.
+the controller is not running: check its logs. An image newer than its chart is a third case — the
+chart's `--controllers` list is what enables the class controller and the reporter, so an old chart
+starts cleanly and silently ignores every classed Service.
 
 ## Upgrade and uninstall
 
 Upgrade with `helm upgrade` or by applying the new `install.yaml`. Existing load balancers are kept.
 Upgrade the chart and the image together: the chart passes
-`--controllers=service-lb-controller,boostrun-class-service-controller`, and an image built before
-the class controller existed does not know the second name, so it refuses to start.
+`--controllers=service-lb-controller,boostrun-class-service-controller,boostrun-foreign-ip-reporter`,
+and an image built before those controllers existed does not know the names, so it refuses to start.
 
 Delete your LoadBalancer Services before uninstalling. Otherwise their load balancers keep running,
 and keep being billed, until you delete them in the platform.
 
 A Service with a `loadBalancerClass` of `boostrun.com/netris` holds the
-`boostrun.com/load-balancer-cleanup` finalizer. If the controller is not running when such a Service
-is deleted, it stays `Terminating`. Remove the finalizer with
+`boostrun.com/load-balancer-cleanup` finalizer, which is released only once the platform has
+finished deleting the load balancers — the delete is asynchronous, and a finalizer that came off
+early would leave a load balancer billing with nothing left to retry it. So a Service that stays
+`Terminating` means the delete has not completed, and that is worth looking at. If the controller is
+not running when such a Service is deleted, it stays `Terminating` too. Remove the finalizer with
 `kubectl patch service <name> --type=merge -p '{"metadata":{"finalizers":null}}'`, then delete its
 load balancers in the platform, because nothing else will.
 

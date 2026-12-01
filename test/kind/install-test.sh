@@ -132,7 +132,7 @@ kind: Service
 metadata: {name: classed, namespace: default}
 spec:
   type: LoadBalancer
-  loadBalancerClass: boostrun.com/ccm
+  loadBalancerClass: boostrun.com/netris
   selector: {app: echo}
   ports: [{port: 80, targetPort: 8080}]
 YAML

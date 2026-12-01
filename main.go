@@ -3,7 +3,7 @@
 //
 // It runs two controllers: service-lb-controller, the upstream one, which serves Services whose
 // loadBalancerClass is unset, and boostrun-class-service-controller, which serves Services that
-// ask for it with loadBalancerClass: boostrun.com/ccm. The platform does not implement node
+// ask for it with loadBalancerClass: boostrun.com/netris. The platform does not implement node
 // lifecycle, zones or routes, so no other controller is enabled.
 package main
 

@@ -103,7 +103,7 @@ These are rejected with an event on the Service:
 - `allocateLoadBalancerNodePorts: false` without explicit node ports. Each port needs a NodePort.
 
 Dual-stack Services get an address for their first IP family only. Services with a
-`loadBalancerClass` other than `boostrun.com/ccm` are ignored.
+`loadBalancerClass` other than `boostrun.com/netris` are ignored.
 
 ### Running alongside another controller
 
@@ -116,7 +116,7 @@ Claim a Service for BoostRun with `spec.loadBalancerClass`:
 ```yaml
 spec:
   type: LoadBalancer
-  loadBalancerClass: boostrun.com/ccm
+  loadBalancerClass: boostrun.com/netris
 ```
 
 Services **without** a class are still served by this controller, so nothing changes on a cluster
@@ -127,8 +127,13 @@ Service a class, or restrict the other controller to its own.
 | `loadBalancerClass` | Served by |
 |---|---|
 | unset | this controller, and any other controller that claims unclassed Services |
-| `boostrun.com/ccm` | this controller only |
+| `boostrun.com/netris` | this controller only |
 | anything else | the controller that owns that class |
+
+The class names the **backend**, not the controller: `netris` is the fabric these load balancers are
+provisioned into. If another backend is added it gets its own class, so a class that names a
+different backend than the Service's network cluster is a mistake this controller can report rather
+than provision.
 
 The field is immutable once set, and Kubernetes clears it when the Service stops being of
 `type: LoadBalancer`, so decide before creating the Service.
@@ -168,7 +173,7 @@ the class controller existed does not know the second name, so it refuses to sta
 Delete your LoadBalancer Services before uninstalling. Otherwise their load balancers keep running,
 and keep being billed, until you delete them in the platform.
 
-A Service with a `loadBalancerClass` of `boostrun.com/ccm` holds the
+A Service with a `loadBalancerClass` of `boostrun.com/netris` holds the
 `boostrun.com/load-balancer-cleanup` finalizer. If the controller is not running when such a Service
 is deleted, it stays `Terminating`. Remove the finalizer with
 `kubectl patch service <name> --type=merge -p '{"metadata":{"finalizers":null}}'`, then delete its

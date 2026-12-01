@@ -24,8 +24,10 @@ import (
 
 const (
 	// LoadBalancerClass is the spec.loadBalancerClass value that asks this controller to provide
-	// the Service's load balancer.
-	LoadBalancerClass = "boostrun.com/ccm"
+	// the Service's load balancer. It names the backend rather than the controller, so a second
+	// backend would be a second class (boostrun.com/<backend>) and a Service can say which one it
+	// wants. The class and the network cluster's fabric have to agree.
+	LoadBalancerClass = "boostrun.com/netris"
 
 	// ClassControllerName is the name the class controller is registered under, so it can be
 	// selected with --controllers.
@@ -47,7 +49,7 @@ const (
 	maxRetryDelay = 300 * time.Second
 )
 
-// ClassController serves Services that opt in with spec.loadBalancerClass: boostrun.com/ccm.
+// ClassController serves Services that opt in with spec.loadBalancerClass: boostrun.com/netris.
 //
 // The upstream service controller only acts on Services whose loadBalancerClass is unset, so on
 // a cluster that also runs another load balancer controller (Cilium's LB IPAM, MetalLB, ...)
